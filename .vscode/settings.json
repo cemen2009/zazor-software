@@ -4,6 +4,19 @@
         "test": true,
         "exit": true,
         "true": true,
-        "command": true
+        "command": true,
+        "/^pwd && command -v node && node --version && command -v npm && npm --version$/": {
+            "approve": true,
+            "matchCommandLine": true
+        },
+        "git rev-parse": true,
+        "npm exec": true,
+        "npm install": true,
+        "/^command -v python3 \\|\\| true; python3 --version; command -v uv \\|\\| true; command -v docker \\|\\| true; command -v curl \\|\\| true$/": {
+            "approve": true,
+            "matchCommandLine": true
+        },
+        "uv": true,
+        "make": true
     }
 }

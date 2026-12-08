@@ -10,19 +10,19 @@ Legend: **Dep** = prerequisite tasks · **AC** = acceptance criteria (all must p
 
 ## Phase 0 — Repo & scaffolding
 
-### [ ] T0.1 Monorepo restructure
+### [x] T0.1 Monorepo restructure
 - Dep: —
 - Move the existing Vite project into `frontend/`; update the Windows launcher (`cd /d "%~dp0frontend"`), root `README.md` (new structure, quick start), `.gitignore` (node_modules, dist, `.env`, `__pycache__`, `.venv`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`), and add `.editorconfig`.
 - Copy `AGENTS.md`, `DESIGN.md`, `TASKS.md` to repo root.
 - AC: `cd frontend && npm ci && npm run build` passes; `.cmd` still launches dev server on port 5180; no stale references to the former frontend `app/` path remain (backend module paths such as `backend/app/` are valid).
 
-### [ ] T0.2 Backend scaffold
+### [x] T0.2 Backend scaffold
 - Dep: T0.1
 - `backend/` with `uv`, `pyproject.toml` (ruff, mypy strict, pytest, pytest-asyncio config per §14), `app/main.py` (factory + lifespan), `config.py` (pydantic-settings, all vars from §4), `errors.py` (problem+json handlers + `AppError` hierarchy), JSON logging + request-id middleware, `GET /healthz`.
 - `Makefile` targets: `dev` (uvicorn --reload :8000), `test`, `lint`, `fmt`, `typecheck`, `migrate`, `db-up`, `openapi`. `docker-compose.yml` with Postgres (same major as Neon). `.env.example`.
 - AC: `make lint typecheck test` green; `curl :8000/healthz` → 200; OpenAPI served at `/api/v1/openapi.json`; docs UI disabled when `ENV=prod`.
 
-### [ ] T0.3 Database layer & migrations
+### [x] T0.3 Database layer & migrations
 - Dep: T0.2
 - `db.py`: async engine/session factory; pool size 3/overflow 2; `pool_pre_ping`; connect timeout ≥ 15 s; **Neon/PgBouncer quirks from §4** (statement cache off, `sslmode`→`ssl`).
 - Alembic (async env, naming convention, `DATABASE_URL_DIRECT` preferred), `Base` with common mixins (`created_at`, `updated_at`), `citext` + `pgcrypto`/`gen_random_uuid` enabled in the first migration.
@@ -33,37 +33,37 @@ Legend: **Dep** = prerequisite tasks · **AC** = acceptance criteria (all must p
 
 ## Phase 1 — AuthN, RBAC, audit
 
-### [ ] T1.1 Identity schema + RBAC seed
+### [x] T1.1 Identity schema + RBAC seed
 - Dep: T0.3
 - Models + migration for `users, roles, permissions, role_permissions, user_roles, refresh_tokens, audit_log` (§5.1).
 - `modules/rbac/catalog.py`: the permission catalog and role→permission map from §7.2 as the single source of truth; idempotent `seed_rbac(session)`.
 - Add the TODO comment #4 from §13 in `modules/rbac/`.
 - AC: seed twice → no duplicates; test asserts `user` has no `admin:*`, `superadmin` has all; constraints (unique email case-insensitive) tested.
 
-### [ ] T1.2 Security primitives
+### [x] T1.2 Security primitives
 - Dep: T0.2
 - `security.py`: Argon2id hash/verify/needs-rehash (thread-pooled), dummy-hash helper for timing equalization, JWT encode/decode (HS256, claims per §6.2), refresh token generator + `sha256` hasher, constant-time compare.
 - Provide `scripts/bench_hash.py` that prints ms per hash; document chosen parameters in `docs/DEPLOY.md` (placeholder until T5.4).
 - AC: unit tests (valid/expired/tampered JWT, wrong secret, rehash path); `mypy --strict` clean; no secrets logged.
 
-### [ ] T1.3 Auth service & endpoints
+### [x] T1.3 Auth service & endpoints
 - Dep: T1.1, T1.2
 - Implement §6.1 endpoints in `modules/auth/{router,service,repo,schemas}.py` incl. refresh rotation + **reuse detection**, cookie settings (§6.2), `REGISTRATION_ENABLED`, password policy, email normalization, change-password (revokes other sessions).
 - **Add the required TODO comments #1, #2, #3 exactly as in §13** at the specified locations.
 - AC: integration tests for every flow in §14 "Auth flow tests"; `Set-Cookie` attributes asserted (HttpOnly, SameSite=Strict, Path, Secure in prod); login failure responses identical for unknown email vs wrong password (status + body); `grep -rn "TODO(auth)\|TODO(security)"` shows all required comments.
 
-### [ ] T1.4 Authorization dependencies & matrix harness
+### [x] T1.4 Authorization dependencies & matrix harness
 - Dep: T1.3
 - `deps.py`: `get_session`, `current_user` (JWT → user + permissions in one query; rejects inactive), `require(permission)`.
 - `tests/authz/test_matrix.py`: enumerates routes from the OpenAPI schema; each route must be declared in a `MATRIX` dict (path+method → expected statuses for anonymous / user_A / user_B-on-A's-object / superadmin) or the test fails.
 - AC: matrix harness works with the routes that exist so far; adding an undeclared route fails the test (prove it in a test).
 
-### [ ] T1.5 Audit service
+### [x] T1.5 Audit service
 - Dep: T1.1
 - `modules/audit/service.py` with `record(session, actor, action, target_type?, target_id?, meta?)`; request context (ip via proxy headers, user agent) captured by a dependency/middleware. Wire events for auth flows (§10).
 - AC: tests assert events are written in the same transaction (rollback removes them) and that passwords/tokens never appear in `meta`.
 
-### [ ] T1.6 Superadmin bootstrap
+### [x] T1.6 Superadmin bootstrap
 - Dep: T1.3, T1.5
 - `bootstrap.py` per §6.3 steps 1–2 and 4 (demo seed hook stubbed, implemented in T2.11); called from lifespan; TODO comment #2 present.
 - AC: tests — creates superadmin; second run no-op; changed env password → rotated + sessions revoked + audit event; missing env: warning in `local/test`, startup failure in `prod`; `register` with `SUPERADMIN_EMAIL` → 409; superadmin role re-added if removed.
@@ -72,22 +72,22 @@ Legend: **Dep** = prerequisite tasks · **AC** = acceptance criteria (all must p
 
 ## Phase 2 — Domain
 
-### [ ] T2.1 Pure domain library
+### [x] T2.1 Pure domain library
 - Dep: T0.2
 - `domain/money.py` (quantize helpers, `Decimal` context), `time.py` (tz day/month ranges, DST-safe), `banks.py` (port `BANKS` names + `canonicalBank` alias logic from `frontend/src/lib/banks.ts`), `fees.py` (§8.3), `limits.py` (§8.5 tone/usage math on plain data), `stats.py` (§8.7).
 - AC: table-driven unit tests for every function incl. edge cases listed in §14; zero I/O imports (enforced by an import-linter style test or a simple AST test).
 
-### [ ] T2.2 Domain schema
+### [x] T2.2 Domain schema
 - Dep: T1.1
 - Models + migrations for `user_settings, limit_groups, cards, balance_checkpoints, deals, deal_allocations, expenses, warm_notes, plans` (§5.2) with all CHECKs, partial unique indexes, FKs (§5.3).
 - AC: migration up/down clean; tests prove CHECK/unique constraints reject bad rows (negative amounts, two checkpoints subjects, duplicate idempotency key per owner, same key different owners allowed).
 
-### [ ] T2.3 Settings, cards, limit groups
+### [x] T2.3 Settings, cards, limit groups
 - Dep: T2.2, T1.4, T2.1
 - Endpoints per §9: `/settings`, `/cards` (+ embedded `limitGroup`, `balance`, `usage`, `tone` — usage/balance can be stubbed `null` until T2.5/T2.6 but the schema must be final), `/limit-groups/{id}`, `PUT /cards/{id}/balance`. ETag/If-Match on cards & limit groups. Card create joins/creates the bank's limit group (FOP gets own group). Settings row auto-created on user registration.
 - AC: CRUD happy/failure tests; 412/428 behavior; delete → 409 when allocations exist; cross-tenant 404; authz matrix entries added.
 
-### [ ] T2.4 Deals
+### [x] T2.4 Deals
 - Dep: T2.3
 - `POST/GET/PATCH /deals`, `GET /deals/{id}`, `void`, `restore`, `POST /deals/preview` (§8.3–8.5, §9). Validations §8.4. Idempotency-Key. `posted_at` immutable. Derived fields on every response. Cursor pagination + filters.
 - Limit warnings may call a stub until T2.5 lands — then wire them (see T2.5 AC).
