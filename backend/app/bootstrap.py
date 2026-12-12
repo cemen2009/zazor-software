@@ -1,6 +1,5 @@
 import logging
 from datetime import UTC, datetime
-from uuid import UUID
 
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,8 +20,11 @@ def _normalize_email(email: str) -> str:
     return email.strip().lower()
 
 
-async def _seed_demo_data(_session: AsyncSession, _user_id: UUID) -> None:
-    return
+async def _seed_demo_data(session: AsyncSession, user: User) -> None:
+    from app.modules.imports.service import seed_demo_data
+
+    if await seed_demo_data(session, user.id, user.timezone):
+        logger.info("Seeded demo dataset for the superadmin")
 
 
 async def bootstrap(session: AsyncSession, settings: Settings) -> User | None:
@@ -88,6 +90,6 @@ async def bootstrap(session: AsyncSession, settings: Settings) -> User | None:
 
     await get_or_create_settings(session, user.id)
     if settings.seed_demo_data:
-        await _seed_demo_data(session, user.id)
+        await _seed_demo_data(session, user)
     await session.commit()
     return user

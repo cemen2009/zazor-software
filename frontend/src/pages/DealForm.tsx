@@ -1,11 +1,16 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDownLeft, ArrowUpRight, Check, Plus, ShieldCheck, X, AlertTriangle, Percent } from 'lucide-react';
-import { useData, useUi } from '../lib/store';
-import type { Card, Deal, Direction, ExFeeMode, Settlement } from '../lib/types';
-import { calcExFee, groupLimits, limitGroupOf, limitKey, limitLead, limitModeOf, limitTone, worstTone, type Tone } from '../lib/calc';
+import { useUi } from '../lib/store';
 import { cardLabel, bankColor, feeFor } from '../lib/banks';
 import { inputNum, num, parseNum, toLocalInput, uah } from '../lib/format';
 import { BankDot, Badge, Bar, Btn, Field, NumInput, Segmented, Select, SlideOver, TextArea, TextInput, cx, toneTextCls, useHotkeySave } from '../components/ui';
+import { ApiError } from '../api/client';
+import { dec, money, type CardVM, type DealVM, type DerivedVM, type Tone } from '../api/convert';
+import { previewDeal, useCards, useDeal, useDealMutations, useSettings, type DealBody } from '../api/hooks';
+
+type Direction = 'sell' | 'buy';
+type ExFeeMode = 'none' | 'maker' | 'taker' | 'custom';
+type Settlement = 'cards' | 'transit';
 
 interface AllocRow {
   key: number;
@@ -20,20 +25,54 @@ let rowSeq = 1;
 const newRow = (cardId: string): AllocRow => ({ key: rowSeq++, cardId, amount: '', fee: '', amountTouched: false, feeTouched: false });
 
 const r2 = (n: number) => Math.round(n * 100) / 100;
+const newKey = () => crypto.randomUUID();
+
+const worst = (tones: Tone[]): Tone =>
+  tones.includes('neg') ? 'neg' : tones.includes('warn') ? 'warn' : tones.includes('pos') ? 'pos' : 'none';
+
+/** Server problem+json → Ukrainian inline message. */
+function dealErrorText(err: unknown): string {
+  if (!(err instanceof ApiError)) return 'Немає зʼєднання з сервером';
+  const byCode: Record<string, string> = {
+    allocation_sum_mismatch: 'Розподіл по картках має дорівнювати сумі ордера',
+    allocations_required: 'Оберіть картку або «Транзит»',
+    transit_has_allocations: 'Транзитний ордер не має розподілу по картках',
+    archived_card: 'Картка в архіві: оберіть іншу',
+    card_not_found: 'Картку не знайдено',
+    exchange_fee_exceeds_amount: 'Комісія біржі більша за суму',
+    precondition_failed: 'Угоду вже змінено в іншому вікні — відкрийте її знову',
+    idempotency_key_reuse: 'Цю угоду вже збережено з іншими даними',
+  };
+  if (byCode[err.code]) return byCode[err.code];
+  if (err.code === 'validation_error') {
+    const field = err.fieldErrors[0]?.field ?? '';
+    if (field.includes('uahAmount')) return 'Вкажіть суму в гривні';
+    if (field.includes('price')) return 'Вкажіть ціну';
+    if (field.includes('ts')) return 'Некоректна дата';
+    if (field.includes('allocations')) return 'Перевірте суми й комісії по картках';
+    return 'Перевірте поля форми';
+  }
+  return err.message || 'Помилка сервера';
+}
 
 export function DealForm() {
   const { open, editId } = useUi((s) => s.dealForm);
   const close = useUi((s) => s.closeDeal);
+  const editing = useDeal(open ? editId : undefined);
   if (!open) return null;
-  return <DealFormInner key={editId ?? 'new'} editId={editId} onClose={close} />;
+  if (editId && !editing.data) return null;
+  return <DealFormInner key={editId ?? 'new'} editing={editing.data} onClose={close} />;
 }
 
-function DealFormInner({ editId, onClose }: { editId?: string; onClose: () => void }) {
-  const { cards, deals, settings, saveDeal } = useData();
+function DealFormInner({ editing, onClose }: { editing?: DealVM; onClose: () => void }) {
+  const editId = editing?.id;
+  const settings = useSettings().data ?? { platforms: ['Binance'], makerPct: 0, takerUsdt: 0, turnoverMode: 'out' as const };
+  const cards = useCards().data ?? [];
+  const { create, update } = useDealMutations();
   const toast = useUi((s) => s.toast);
-  const editing = editId ? deals.find((d) => d.id === editId) : undefined;
   const usable = cards.filter((c) => c.status !== 'archived');
   const firstCard = usable.find((c) => c.status === 'active') ?? usable[0];
+  const idempotencyKey = useRef(newKey());
 
   const [direction, setDirection] = useState<Direction>(editing?.direction ?? 'sell');
   const [ts, setTs] = useState(toLocalInput(editing ? new Date(editing.ts) : new Date()));
@@ -55,16 +94,15 @@ function DealFormInner({ editId, onClose }: { editId?: string; onClose: () => vo
   const [pctStr, setPctStr] = useState('');
   const [fixStr, setFixStr] = useState('');
   const [tried, setTried] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [serverError, setServerError] = useState<string | null>(null);
 
   const isSell = direction === 'sell';
   const fiat = parseNum(uahStr);
   const price = parseNum(priceStr);
-  const qty = price > 0 ? fiat / price : 0;
-  const exFee = calcExFee(qty, feeMode, parseNum(customStr), customUnit, settings);
-  const usdtNet = isSell ? qty + exFee : qty - exFee;
-  const cardById = (id: string) => cards.find((c) => c.id === id);
+  const cardById = (id: string): CardVM | undefined => cards.find((c) => c.id === id);
 
-  // Автозаповнення суми та комісії, поки користувач їх не змінював.
+  // Input convenience: split amount and the card's default fee are pre-filled until edited.
   const effRows = useMemo(() => {
     return rows.map((r, i) => {
       let amount = parseNum(r.amount);
@@ -74,7 +112,7 @@ function DealFormInner({ editId, onClose }: { editId?: string; onClose: () => vo
       let fee = parseNum(r.fee);
       if (!r.feeTouched) {
         const c = cardById(r.cardId);
-        fee = c ? feeFor(amount, c.defaultFeePct, c.defaultFeeFixed ?? 0) : 0;
+        fee = c ? feeFor(amount, c.defaultFeePct, c.defaultFeeFixed) : 0;
       }
       return { ...r, amountN: amount, feeN: fee, index: i };
     });
@@ -82,107 +120,166 @@ function DealFormInner({ editId, onClose }: { editId?: string; onClose: () => vo
   }, [rows, fiat, cards]);
 
   const allocated = effRows.reduce((s, r) => s + r.amountN, 0);
-  const totalBankFee = settlement === 'cards' ? effRows.reduce((s, r) => s + r.feeN, 0) : 0;
   const diff = r2(fiat - allocated);
-  const uahNet = isSell ? fiat - totalBankFee : fiat + totalBankFee;
-  const real = usdtNet > 0 ? uahNet / usdtNet : 0;
-
   const at = new Date(ts);
-  const countsHere = settings.turnoverMode === 'both' || (settings.turnoverMode === 'in' ? isSell : !isSell);
 
-  // Перевірка лімітів по групі: картки одного банку — спільно, рахунок ФОП — окремо (і рахується на вхід).
-  const checks = useMemo(() => {
-    if (settlement !== 'cards') return [];
-    const byGroup = new Map<string, { add: number; addO: number; used: Card[] }>();
-    for (const r of effRows) {
-      const c = cardById(r.cardId);
-      if (!c) continue;
-      const key = limitKey(c);
-      const g = byGroup.get(key) ?? { add: 0, addO: 0, used: [] };
-      g.add += r.amountN;
-      g.addO += 1;
-      if (!g.used.includes(c)) g.used.push(c);
-      byGroup.set(key, g);
+  const body: DealBody | null = useMemo(() => {
+    if (!(fiat > 0) || !(price > 0) || isNaN(at.getTime())) return null;
+    return {
+      ts: at.toISOString(),
+      platform,
+      direction,
+      uahAmount: money(fiat),
+      price: dec(price),
+      exFeeMode: feeMode,
+      exFeeCustom: dec(parseNum(customStr)),
+      exFeeCustomUnit: customUnit,
+      settlement,
+      allocations:
+        settlement === 'cards'
+          ? effRows.filter((r) => r.cardId).map((r) => ({ cardId: r.cardId, amount: money(r.amountN), fee: money(r.feeN) }))
+          : [],
+      counterparty: counterparty.trim() || null,
+      memo: memo.trim() || null,
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fiat, price, ts, platform, direction, feeMode, customStr, customUnit, settlement, effRows, counterparty, memo]);
+
+  // Derived values, validations and limit warnings come from the server (debounced dry-run).
+  const [preview, setPreview] = useState<DerivedVM | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const bodyKey = JSON.stringify(body);
+  useEffect(() => {
+    if (!body) {
+      setPreview(null);
+      setPreviewError(null);
+      return;
     }
-    return Array.from(byGroup.entries()).map(([key, g]) => {
-      const first = g.used[0];
-      const card = limitLead(cards, first);
-      const live = limitGroupOf(cards, first).filter((c) => c.status !== 'archived');
+    const ctrl = new AbortController();
+    const t = setTimeout(() => {
+      previewDeal(body, editId, ctrl.signal)
+        .then((p) => {
+          setPreview(p);
+          setPreviewError(null);
+        })
+        .catch((err) => {
+          if (ctrl.signal.aborted) return;
+          setPreviewError(dealErrorText(err));
+        });
+    }, 250);
+    return () => {
+      clearTimeout(t);
+      ctrl.abort();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bodyKey, editId]);
+
+  const qty = preview?.qty ?? 0;
+  const exFee = preview?.exFee ?? 0;
+  const usdtNet = preview?.usdtNet ?? 0;
+  const totalBankFee = preview?.bankFees ?? 0;
+  const uahNet = preview?.uahNet ?? 0;
+  const real = preview?.realPrice ?? 0;
+
+  // Limit panel per limit group, from the server's usage-after and warnings.
+  const checks = useMemo(() => {
+    if (settlement !== 'cards' || !preview) return [];
+    return preview.usageAfter.map((u) => {
+      const members = effRows.map((r) => cardById(r.cardId)).filter((c): c is CardVM => !!c && c.limitGroupId === u.limitGroupId);
+      const used = Array.from(new Set(members));
+      const lead = cards.find((c) => c.limitGroupId === u.limitGroupId)!;
+      const first = used[0] ?? lead;
+      const live = cards.filter((c) => c.limitGroupId === u.limitGroupId && c.status !== 'archived');
       const label = first.isFop ? cardLabel(first) : live.length > 1 ? `${first.bank} (спільно ${live.length} рах.)` : cardLabel(first);
-      const gMode = limitModeOf(first, settings.turnoverMode);
-      const lim = groupLimits(deals, cards, first, isNaN(at.getTime()) ? new Date() : at, settings.turnoverMode, editId);
-      const add = g.add;
-      // Чи йде цей ордер в оборот групи (картка: за налаштуванням; ФОП: лише надходження)
-      const countsGroup = gMode === 'both' || (gMode === 'in' ? isSell : !isSell);
-      const addT = countsGroup ? add : 0;
-      const addO = g.addO;
+      const warning = (code: string): Tone =>
+        preview.warnings.find((w) => w.limitGroupId === u.limitGroupId && w.code === code)?.tone ?? 'pos';
+      const item = (label: string, used: number, limit: number, unit: string, code: string) => ({
+        label,
+        used,
+        limit,
+        unit,
+        tone: (limit ? warning(code) : 'none') as Tone,
+      });
       const items = [
-        { label: 'Оборот за день', used: lim.day.turnover + addT, limit: card.dailyLimit, unit: '₴' },
-        { label: 'Оборот за місяць', used: lim.month.turnover + addT, limit: card.monthlyLimit, unit: '₴' },
-        { label: 'Операцій за день', used: lim.day.ops + addO, limit: card.dailyOps, unit: 'оп.' },
-        { label: 'Операцій за місяць', used: lim.month.ops + addO, limit: card.monthlyOps, unit: 'оп.' },
-      ].map((x) => ({ ...x, tone: limitTone(x.used, x.limit, card.warnPct) }));
-      let tone: Tone = worstTone(...items.map((x) => x.tone));
-      // Макс. разова сума — для кожного рахунку свій
-      const singleCard = g.used.find((c) => c.maxSingle && effRows.some((r) => r.cardId === c.id && r.amountN > c.maxSingle!));
+        item('Оборот за день', u.day.turnover, lead.dailyLimit, '₴', 'LIMIT_DAILY_TURNOVER'),
+        item('Оборот за місяць', u.month.turnover, lead.monthlyLimit, '₴', 'LIMIT_MONTHLY_TURNOVER'),
+        item('Операцій за день', u.day.ops, lead.dailyOps, 'оп.', 'LIMIT_DAILY_OPS'),
+        item('Операцій за місяць', u.month.ops, lead.monthlyOps, 'оп.', 'LIMIT_MONTHLY_OPS'),
+      ];
+      let tone: Tone = worst(items.map((x) => x.tone));
+      // Card attributes (not limit math): max single amount, blocked / paused status.
+      const singleCard = used.find((c) => c.maxSingle && effRows.some((r) => r.cardId === c.id && r.amountN > c.maxSingle!));
       const single = !!singleCard;
       if (single) tone = 'neg';
-      const blocked = g.used.find((c) => c.status === 'blocked');
-      const paused = g.used.find((c) => c.status === 'paused');
+      const blocked = used.find((c) => c.status === 'blocked');
+      const paused = used.find((c) => c.status === 'paused');
       if (blocked) tone = 'neg';
       if (paused && tone !== 'neg') tone = 'warn';
-      return { bank: key, card, label, isFop: first.isFop, countsGroup, singleCard, blocked, paused, add, addO, items, tone, single };
+      const mine = effRows.filter((r) => members.some((m) => m.id === r.cardId));
+      return {
+        bank: u.limitGroupId,
+        bankName: first.bank,
+        card: lead,
+        label,
+        isFop: first.isFop,
+        singleCard,
+        blocked,
+        paused,
+        add: mine.reduce((s, r) => s + r.amountN, 0),
+        addO: mine.length,
+        items,
+        tone,
+        single,
+      };
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [effRows, settlement, deals, ts, settings.turnoverMode, editId, countsHere, cards]);
+  }, [preview, effRows, settlement, cards]);
 
   const errors: string[] = [];
   if (fiat <= 0) errors.push('Вкажіть суму в гривні');
   if (price <= 0) errors.push('Вкажіть ціну');
   if (isNaN(at.getTime())) errors.push('Некоректна дата');
-  if (!isSell && usdtNet <= 0 && fiat > 0 && price > 0) errors.push('Комісія біржі більша за суму');
   if (settlement === 'cards') {
     if (!usable.length) errors.push('Спершу додайте картку на сторінці «Картки»');
     if (effRows.some((r) => !r.cardId)) errors.push('Оберіть картку');
-    if (Math.abs(diff) > 0.009) errors.push('Розподіл по картках має дорівнювати сумі ордера');
   }
-  const canSave = errors.length === 0;
+  if (previewError) errors.push(previewError);
+  if (serverError) errors.unshift(serverError);
+  const canSave = !!body && !previewError && errors.length === 0 && !saving;
 
   const doSave = useCallback(
-    (again: boolean) => {
+    async (again: boolean) => {
       setTried(true);
-      if (!canSave) return;
-      const deal: Omit<Deal, 'id'> & { id?: string } = {
-        id: editId,
-        ts: new Date(ts).toISOString(),
-        platform,
-        direction,
-        uah: fiat,
-        price,
-        exFeeMode: feeMode,
-        exFeeCustom: parseNum(customStr),
-        exFeeCustomUnit: customUnit,
-        exFee,
-        settlement,
-        allocations: settlement === 'cards' ? effRows.map((r) => ({ cardId: r.cardId, amount: r.amountN, fee: r.feeN })) : [],
-        counterparty: counterparty.trim(),
-        memo: memo.trim(),
-      };
-      saveDeal(deal);
-      toast(editId ? 'Угоду оновлено' : `Збережено: ${isSell ? 'продаж' : 'купівля'} ${num(qty)} USDT`);
-      if (again && !editId) {
-        setUahStr('');
-        setPriceStr('');
-        setCounterparty('');
-        setMemo('');
-        setTs(toLocalInput(new Date()));
-        setRows((rs) => rs.slice(0, 1).map((r) => ({ ...newRow(r.cardId) })));
-        setTried(false);
-      } else onClose();
+      if (!canSave || !body) return;
+      setSaving(true);
+      setServerError(null);
+      try {
+        const saved = editing
+          ? await update.mutateAsync({ id: editing.id, version: editing.version, body })
+          : await create.mutateAsync({ body, idempotencyKey: idempotencyKey.current });
+        const over = saved.warnings.some((w) => w.tone === 'neg');
+        toast(
+          (editing ? 'Угоду оновлено' : `Збережено: ${isSell ? 'продаж' : 'купівля'} ${num(saved.qty)} USDT`) + (over ? ' · понад ліміт' : ''),
+        );
+        if (again && !editing) {
+          idempotencyKey.current = newKey();
+          setUahStr('');
+          setPriceStr('');
+          setCounterparty('');
+          setMemo('');
+          setTs(toLocalInput(new Date()));
+          setRows((rs) => rs.slice(0, 1).map((r) => ({ ...newRow(r.cardId) })));
+          setTried(false);
+        } else onClose();
+      } catch (err) {
+        setServerError(dealErrorText(err));
+      } finally {
+        setSaving(false);
+      }
     },
-    [canSave, editId, ts, platform, direction, fiat, price, feeMode, customStr, customUnit, exFee, settlement, effRows, counterparty, memo, saveDeal, toast, isSell, qty, onClose],
+    [canSave, body, editing, update, create, toast, isSell, onClose],
   );
-  const saveMain = useCallback(() => doSave(false), [doSave]);
+  const saveMain = useCallback(() => void doSave(false), [doSave]);
   useHotkeySave(true, saveMain);
 
   const updRow = (key: number, patch: Partial<AllocRow>) => setRows((rs) => rs.map((r) => (r.key === key ? { ...r, ...patch } : r)));
@@ -245,11 +342,11 @@ function DealFormInner({ editId, onClose }: { editId?: string; onClose: () => vo
       <div className="flex gap-2">
         <Btn onClick={onClose} className="flex-1">Скасувати</Btn>
         {!editId && (
-          <Btn variant="soft" className="flex-1" onClick={() => doSave(true)}>
+          <Btn variant="soft" className="flex-1" disabled={saving} onClick={() => void doSave(true)}>
             Зберегти й ще
           </Btn>
         )}
-        <Btn variant="primary" className="flex-1" onClick={saveMain}>
+        <Btn variant="primary" className="flex-1" disabled={saving} onClick={saveMain}>
           <Check size={14} /> Зберегти
         </Btn>
       </div>
@@ -381,7 +478,7 @@ function DealFormInner({ editId, onClose }: { editId?: string; onClose: () => vo
             <div className="space-y-2">
               {effRows.map((r) => {
                 const card = cardById(r.cardId);
-                const chk = card ? checks.find((c) => c.bank === limitKey(card)) : undefined;
+                const chk = card ? checks.find((c) => c.bank === card.limitGroupId) : undefined;
                 // Показуємо найтісніший із грошових лімітів: денний або місячний.
                 const money = (chk?.items.slice(0, 2) ?? []).filter((x) => x.limit > 0);
                 const month = money.length ? money.reduce((a, b) => (b.limit - b.used < a.limit - a.used ? b : a)) : undefined;
@@ -536,7 +633,7 @@ function DealFormInner({ editId, onClose }: { editId?: string; onClose: () => vo
               {checks.map((c) => (
                 <div key={c.bank} className="py-2 first:pt-0 last:pb-0">
                   <div className="mb-1 flex items-center gap-2">
-                    <BankDot color={bankColor(c.bank)} />
+                    <BankDot color={bankColor(c.bankName)} />
                     <span className="flex-1 text-[12px] font-medium">{c.label}</span>
                     <ToneIcon tone={c.tone} />
                   </div>
@@ -554,7 +651,7 @@ function DealFormInner({ editId, onClose }: { editId?: string; onClose: () => vo
                     ))}
                   </div>
                   <div className="mt-1 text-[11px] text-faint num">
-                    Цей ордер додає: {c.countsGroup ? uah(c.add, 2) : '0 ₴ обороту'} · +{c.addO} оп.
+                    Цей ордер: {uah(c.add, 2)} · +{c.addO} оп.
                     {c.isFop ? ' · ліміт ФОП рахується на вхід (надходження)' : ''}
                     {c.singleCard ? ` · більше за макс. разову суму ${cardLabel(c.singleCard)} (${uah(c.singleCard.maxSingle!)})` : ''}
                   </div>
@@ -582,7 +679,7 @@ function ToneIcon({ tone }: { tone: Tone }) {
   return <span className="flex h-4 w-4 items-center justify-center rounded-full bg-pos text-white"><Check size={11} /></span>;
 }
 
-function LimitBanner({ checks }: { checks: { bank: string; label: string; blocked?: Card; paused?: Card; tone: Tone; items: { label: string; used: number; limit: number; tone: Tone }[] }[] }) {
+function LimitBanner({ checks }: { checks: { bank: string; label: string; blocked?: CardVM; paused?: CardVM; tone: Tone; items: { label: string; used: number; limit: number; tone: Tone }[] }[] }) {
   if (!checks.length) return null;
   const bad = checks.filter((c) => c.tone === 'neg');
   const warn = checks.filter((c) => c.tone === 'warn');

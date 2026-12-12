@@ -1,10 +1,12 @@
+from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy import String, and_, cast, delete, or_, select
+from sqlalchemy import ColumnElement, String, and_, case, cast, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.modules.cards.models import Card
+from app.modules.cards.models import Card, LimitGroup
 from app.modules.deals.models import Deal, DealAllocation
 from app.modules.settings.models import UserSettings
 
@@ -86,6 +88,21 @@ async def get_cards(
     return {card.id: card for card in cards}
 
 
+async def get_limit_groups(
+    session: AsyncSession,
+    owner_id: UUID,
+    group_ids: set[UUID],
+) -> list[LimitGroup]:
+    if not group_ids:
+        return []
+    statement = (
+        select(LimitGroup)
+        .where(LimitGroup.owner_id == owner_id, LimitGroup.id.in_(group_ids))
+        .order_by(LimitGroup.id)
+    )
+    return list((await session.scalars(statement)).all())
+
+
 async def insert_deal(
     session: AsyncSession,
     deal: Deal,
@@ -118,49 +135,62 @@ async def replace_allocations(
     await session.flush()
 
 
-async def list_deals(
-    session: AsyncSession,
-    owner_id: UUID,
-    *,
-    from_ts: datetime | None,
-    to_ts: datetime | None,
-    platform: str | None,
-    direction: str | None,
-    card_id: UUID | None,
-    query: str | None,
-    include_voided: bool,
-    before: tuple[datetime, UUID] | None,
-    limit: int,
-) -> list[Deal]:
-    statement = select(Deal).where(Deal.owner_id == owner_id)
-    if not include_voided:
-        statement = statement.where(Deal.status == "active")
-    if from_ts is not None:
-        statement = statement.where(Deal.ts >= from_ts)
-    if to_ts is not None:
-        statement = statement.where(Deal.ts < to_ts)
-    if platform is not None:
-        statement = statement.where(Deal.platform == platform)
-    if direction is not None:
-        statement = statement.where(Deal.direction == direction)
-    if card_id is not None:
-        statement = statement.where(
+@dataclass(frozen=True)
+class DealFilters:
+    from_ts: datetime | None = None
+    to_ts: datetime | None = None
+    platform: str | None = None
+    direction: str | None = None
+    settlement: str | None = None
+    card_id: UUID | None = None
+    query: str | None = None
+    include_voided: bool = False
+
+
+def _filtered(owner_id: UUID, filters: DealFilters) -> list[ColumnElement[bool]]:
+    conditions: list[ColumnElement[bool]] = [Deal.owner_id == owner_id]
+    if not filters.include_voided:
+        conditions.append(Deal.status == "active")
+    if filters.from_ts is not None:
+        conditions.append(Deal.ts >= filters.from_ts)
+    if filters.to_ts is not None:
+        conditions.append(Deal.ts < filters.to_ts)
+    if filters.platform is not None:
+        conditions.append(Deal.platform == filters.platform)
+    if filters.direction is not None:
+        conditions.append(Deal.direction == filters.direction)
+    if filters.settlement is not None:
+        conditions.append(Deal.settlement == filters.settlement)
+    if filters.card_id is not None:
+        conditions.append(
             Deal.id.in_(
                 select(DealAllocation.deal_id).where(
                     DealAllocation.owner_id == owner_id,
-                    DealAllocation.card_id == card_id,
+                    DealAllocation.card_id == filters.card_id,
                 )
             )
         )
-    if query:
-        pattern = f"%{query}%"
-        statement = statement.where(
+    if filters.query:
+        pattern = f"%{filters.query}%"
+        conditions.append(
             or_(
                 Deal.counterparty.ilike(pattern),
                 Deal.memo.ilike(pattern),
                 cast(Deal.id, String).ilike(pattern),
             )
         )
+    return conditions
+
+
+async def list_deals(
+    session: AsyncSession,
+    owner_id: UUID,
+    filters: DealFilters,
+    *,
+    before: tuple[datetime, UUID] | None,
+    limit: int,
+) -> list[Deal]:
+    statement = select(Deal).where(*_filtered(owner_id, filters))
     if before is not None:
         before_ts, before_id = before
         statement = statement.where(
@@ -168,6 +198,37 @@ async def list_deals(
         )
     statement = statement.order_by(Deal.ts.desc(), Deal.id.desc()).limit(limit)
     return list((await session.scalars(statement)).all())
+
+
+async def summarize_deals(
+    session: AsyncSession, owner_id: UUID, filters: DealFilters
+) -> tuple[int, int, Decimal, Decimal, Decimal]:
+    """(count, sell_count, Σ uah, Σ qty_usdt, Σ bank fees) over the whole filtered set."""
+    fees = (
+        select(DealAllocation.deal_id, func.sum(DealAllocation.fee).label("fee"))
+        .where(DealAllocation.owner_id == owner_id)
+        .group_by(DealAllocation.deal_id)
+        .subquery()
+    )
+    row = (
+        await session.execute(
+            select(
+                func.count(Deal.id),
+                func.count(Deal.id).filter(Deal.direction == "sell"),
+                func.coalesce(func.sum(Deal.uah_amount), 0),
+                func.coalesce(func.sum(Deal.uah_amount / Deal.price), 0),
+                func.coalesce(
+                    func.sum(
+                        case((Deal.settlement == "cards", func.coalesce(fees.c.fee, 0)), else_=0)
+                    ),
+                    0,
+                ),
+            )
+            .outerjoin(fees, fees.c.deal_id == Deal.id)
+            .where(*_filtered(owner_id, filters))
+        )
+    ).one()
+    return int(row[0]), int(row[1]), Decimal(row[2]), Decimal(row[3]), Decimal(row[4])
 
 
 async def increment_version(session: AsyncSession, deal: Deal) -> None:

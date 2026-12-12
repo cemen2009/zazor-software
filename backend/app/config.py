@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     seed_demo_data: bool = Field(default=False, validation_alias="SEED_DEMO_DATA")
     default_timezone: str = Field(default="Europe/Kyiv", validation_alias="DEFAULT_TIMEZONE")
     log_level: str = Field(default="INFO", validation_alias="LOG_LEVEL")
+    static_dir: Path = Field(default=Path("/app/static"), validation_alias="STATIC_DIR")
 
     @field_validator("jwt_secret")
     @classmethod

@@ -1,17 +1,19 @@
 import { useStored } from '../lib/useStored';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { ArrowDownLeft, ArrowUpRight, Download, Info, Pencil, Plus, Search, Trash2 } from 'lucide-react';
-import { useData, useUi } from '../lib/store';
-import { bankFees, dealQty, dealUsdtNet, inRange, PERIODS, periodRange, realPrice, statsFor, type Period } from '../lib/calc';
+import { useUi } from '../lib/store';
 import { bankColor, cardShort } from '../lib/banks';
 import { dayLabel, num, signed, time, uah } from '../lib/format';
 import { Badge, BankDot, Btn, Empty, IconBtn, Kpi, Modal, Segmented, Select, TextInput, cx } from '../components/ui';
-import type { Deal } from '../lib/types';
+import { EMPTY_STATS, toNum, type DealVM } from '../api/convert';
+import { PERIODS, fetchAllDeals, useCards, useDealMutations, useDeals, useSettings, useStats, type DealFilters, type Period } from '../api/hooks';
 
 const PAGE = 25;
 
 export function Deals() {
-  const { deals, cards, expenses, settings, deleteDeal, saveDeal } = useData();
+  const settings = useSettings().data;
+  const cards = useCards().data ?? [];
+  const { voidDeal, restore } = useDealMutations();
   const { openDeal, toast } = useUi();
   const [period, setPeriod] = useStored<Period>('deals.period', 'today');
   const [dir, setDir] = useStored<'all' | 'sell' | 'buy'>('deals.dir', 'all');
@@ -19,36 +21,50 @@ export function Deals() {
   const [cardF, setCardF] = useStored('deals.card', 'all');
   const [q, setQ] = useState('');
   const [page, setPage] = useState(0);
-  const [toDelete, setToDelete] = useState<Deal | null>(null);
+  const [toDelete, setToDelete] = useState<DealVM | null>(null);
+  const [qDebounced, setQDebounced] = useState('');
+  useEffect(() => {
+    const t = setTimeout(() => setQDebounced(q.trim()), 300);
+    return () => clearTimeout(t);
+  }, [q]);
 
-  const [from, to] = periodRange(period);
-  const stats = statsFor(deals, expenses, settings.usdtRate, from, to);
+  const stats = useStats(period).data?.current ?? EMPTY_STATS;
+  const allCount = useStats('all').data?.current.count ?? 0;
   const cardById = (id: string) => cards.find((c) => c.id === id);
 
-  const filtered = useMemo(() => {
-    const qq = q.trim().toLowerCase();
-    return deals.filter((d) => {
-      if (!inRange(d.ts, from, to)) return false;
-      if (dir !== 'all' && d.direction !== dir) return false;
-      if (platform !== 'all' && d.platform !== platform) return false;
-      if (cardF === 'transit' && d.settlement !== 'transit') return false;
-      if (cardF !== 'all' && cardF !== 'transit' && !d.allocations.some((a) => a.cardId === cardF)) return false;
-      if (qq && !`${d.counterparty} ${d.memo}`.toLowerCase().includes(qq)) return false;
-      return true;
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [deals, period, dir, platform, cardF, q]);
-
-  const pages = Math.max(1, Math.ceil(filtered.length / PAGE));
-  const cur = Math.min(page, pages - 1);
-  const rows = filtered.slice(cur * PAGE, cur * PAGE + PAGE);
-  const tot = filtered.reduce(
-    (a, d) => ({ usdt: a.usdt + dealQty(d), uah: a.uah + d.uah, sell: a.sell + (d.direction === 'sell' ? 1 : 0), fee: a.fee + bankFees(d) }),
-    { usdt: 0, uah: 0, sell: 0, fee: 0 },
+  // Filtering, totals and paging happen on the server (cursor pages of 25).
+  const filters = useMemo<DealFilters>(
+    () => ({
+      period,
+      ...(dir !== 'all' ? { direction: dir } : {}),
+      ...(platform !== 'all' ? { platform } : {}),
+      ...(cardF === 'transit' ? { settlement: 'transit' as const } : cardF !== 'all' ? { cardId: cardF } : {}),
+      ...(qDebounced ? { q: qDebounced } : {}),
+    }),
+    [period, dir, platform, cardF, qDebounced],
   );
-  const platforms = Array.from(new Set([...settings.platforms, ...deals.map((d) => d.platform)]));
+  const dealsQuery = useDeals(filters, PAGE);
+  const loaded = dealsQuery.data?.pages ?? [];
+  const summary = loaded[0]?.summary;
+  const total = summary?.count ?? 0;
+  const pages = Math.max(1, Math.ceil(total / PAGE));
+  const cur = Math.min(page, Math.max(0, loaded.length - 1));
+  const rows = loaded[cur]?.items ?? [];
+  useEffect(() => setPage(0), [filters]);
+  const goPage = async (n: number) => {
+    if (n >= loaded.length && dealsQuery.hasNextPage) await dealsQuery.fetchNextPage();
+    setPage(n);
+  };
+  const tot = {
+    usdt: toNum(summary?.usdt),
+    uah: toNum(summary?.uah),
+    sell: summary?.sellCount ?? 0,
+    fee: toNum(summary?.bankFees),
+  };
+  const platforms = settings?.platforms ?? [];
 
-  const exportCsv = () => {
+  const exportCsv = async () => {
+    const filtered = await fetchAllDeals(filters);
     const head = ['Дата', 'Платформа', 'Напрям', 'USDT', 'Ціна', 'Сума ₴', 'Комісія біржі USDT', 'Комісія банку ₴', 'Картки', 'Реальна ціна', 'Контрагент', 'Нотатка'];
     const esc = (v: string | number) => `"${String(v).replace(/"/g, '""')}"`;
     const lines = filtered.map((d) =>
@@ -56,13 +72,13 @@ export function Deals() {
         new Date(d.ts).toLocaleString('uk-UA'),
         d.platform,
         d.direction === 'sell' ? 'Продаж' : 'Купівля',
-        dealQty(d).toFixed(2),
+        d.qty.toFixed(2),
         d.price,
         d.uah,
         d.exFee,
-        bankFees(d),
+        d.bankFees,
         d.settlement === 'transit' ? 'Транзит' : d.allocations.map((a) => { const c = cardById(a.cardId); return `${c ? cardShort(c) : 'Видалена'}: ${a.amount}`; }).join('; '),
-        realPrice(d).toFixed(4),
+        d.realPrice.toFixed(4),
         d.counterparty,
         d.memo,
       ].map(esc).join(';'),
@@ -81,11 +97,11 @@ export function Deals() {
     <div className="space-y-3">
       <div className="flex flex-wrap items-center gap-2">
         <h1 className="text-[20px] font-semibold tracking-tight">Журнал угод</h1>
-        <Badge>{deals.length} ордерів</Badge>
+        <Badge>{allCount} ордерів</Badge>
         <span className="text-[12px] text-muted">· один рядок = один ордер</span>
         <div className="ml-auto flex items-center gap-2">
           <Segmented size="sm" value={period} onChange={(v) => { setPeriod(v); setPage(0); }} options={PERIODS.map((p) => ({ value: p.value, label: p.label }))} />
-          <Btn onClick={exportCsv} disabled={!filtered.length}>
+          <Btn onClick={() => void exportCsv()} disabled={!total}>
             <Download size={14} /> CSV
           </Btn>
           <Btn variant="primary" onClick={() => openDeal()}>
@@ -152,10 +168,10 @@ export function Deals() {
       <div className="overflow-hidden rounded-lg border border-line bg-surface">
         <div className="flex items-center justify-between border-b border-line px-3 py-2">
           <span className="label flex items-center gap-1.5"><span className="h-1.5 w-1.5 rounded-full bg-info" /> Потік ордерів</span>
-          <span className="text-[11px] text-muted">{filtered.length ? `Ордери ${cur * PAGE + 1}–${cur * PAGE + rows.length} з ${filtered.length}` : 'Немає ордерів'}</span>
+          <span className="text-[11px] text-muted">{total ? `Ордери ${cur * PAGE + 1}–${cur * PAGE + rows.length} з ${total}` : dealsQuery.isLoading ? 'Завантаження…' : 'Немає ордерів'}</span>
         </div>
-        {!filtered.length ? (
-          <Empty title={deals.length ? 'За цими фільтрами нічого немає' : 'Ще немає жодної угоди'}>
+        {!total ? (
+          <Empty title={dealsQuery.isLoading ? 'Завантаження…' : allCount ? 'За цими фільтрами нічого немає' : 'Ще немає жодної угоди'}>
             <Btn variant="primary" onClick={() => openDeal()}><Plus size={14} /> Додати угоду</Btn>
           </Empty>
         ) : (
@@ -192,7 +208,7 @@ export function Deals() {
                           {sell ? <ArrowUpRight size={12} /> : <ArrowDownLeft size={12} />} {sell ? 'ПРОДАЖ' : 'КУПІВЛЯ'}
                         </Badge>
                       </td>
-                      <td className={cx('text-right font-medium num', sell ? 'text-neg' : 'text-pos')}>{num(dealQty(d))}</td>
+                      <td className={cx('text-right font-medium num', sell ? 'text-neg' : 'text-pos')}>{num(d.qty)}</td>
                       <td className="text-right num">{num(d.price)}</td>
                       <td className="text-right font-medium num">{num(d.uah)}</td>
                       <td>
@@ -213,9 +229,9 @@ export function Deals() {
                           </div>
                         )}
                       </td>
-                      <td className="text-right num text-muted">{bankFees(d) ? num(bankFees(d)) : '—'}</td>
+                      <td className="text-right num text-muted">{d.bankFees ? num(d.bankFees) : '—'}</td>
                       <td className="text-right num text-muted">{d.exFee ? num(d.exFee) : '—'}</td>
-                      <td className="text-right font-medium num">{num(realPrice(d))}</td>
+                      <td className="text-right font-medium num">{num(d.realPrice)}</td>
                       <td className="max-w-[200px]">
                         <div className="truncate text-[12px]" title={d.counterparty}>{d.counterparty}</div>
                         <div className="truncate text-[11px] text-muted" title={d.memo}>{d.memo}</div>
@@ -223,7 +239,7 @@ export function Deals() {
                       <td className="whitespace-nowrap text-right">
                         <span className="opacity-0 group-hover:opacity-100">
                           <IconBtn title="Редагувати" onClick={() => openDeal(d.id)}><Pencil size={13} /></IconBtn>
-                          <IconBtn title="Видалити" onClick={() => setToDelete(d)} className="hover:!text-neg"><Trash2 size={13} /></IconBtn>
+                          <IconBtn title="Анулювати" onClick={() => setToDelete(d)} className="hover:!text-neg"><Trash2 size={13} /></IconBtn>
                         </span>
                       </td>
                     </tr>
@@ -232,8 +248,8 @@ export function Deals() {
               </tbody>
               <tfoot>
                 <tr className="bg-info-soft/50 text-[12px] font-medium [&>td]:px-2 [&>td]:py-2">
-                  <td className="pl-3 label" colSpan={2}>Разом ({filtered.length})</td>
-                  <td className="text-muted">{tot.sell} прод. / {filtered.length - tot.sell} куп.</td>
+                  <td className="pl-3 label" colSpan={2}>Разом ({total})</td>
+                  <td className="text-muted">{tot.sell} прод. / {total - tot.sell} куп.</td>
                   <td className="text-right num">{num(tot.usdt)}</td>
                   <td />
                   <td className="text-right num">{uah(tot.uah)}</td>
@@ -248,10 +264,8 @@ export function Deals() {
         {pages > 1 && (
           <div className="flex items-center justify-end gap-1 border-t border-line px-3 py-2">
             <Btn size="sm" disabled={cur === 0} onClick={() => setPage(cur - 1)}>Назад</Btn>
-            {Array.from({ length: pages }, (_, i) => (
-              <Btn key={i} size="sm" variant={i === cur ? 'primary' : 'secondary'} onClick={() => setPage(i)}>{i + 1}</Btn>
-            ))}
-            <Btn size="sm" disabled={cur >= pages - 1} onClick={() => setPage(cur + 1)}>Далі</Btn>
+            <span className="px-2 text-[12px] text-muted num">{cur + 1} / {pages}</span>
+            <Btn size="sm" disabled={cur >= pages - 1 || dealsQuery.isFetchingNextPage} onClick={() => void goPage(cur + 1)}>Далі</Btn>
           </div>
         )}
       </div>
@@ -259,7 +273,7 @@ export function Deals() {
       <Modal
         open={!!toDelete}
         onClose={() => setToDelete(null)}
-        title="Видалити угоду?"
+        title="Анулювати угоду?"
         footer={
           <>
             <Btn onClick={() => setToDelete(null)}>Скасувати</Btn>
@@ -267,19 +281,25 @@ export function Deals() {
               variant="danger"
               onClick={() => {
                 const d = toDelete!;
-                deleteDeal(d.id);
                 setToDelete(null);
-                toast('Угоду видалено', () => saveDeal(d));
+                voidDeal.mutate(
+                  { id: d.id, version: d.version },
+                  {
+                    onSuccess: (voided) =>
+                      toast('Угоду анульовано', () => restore.mutate({ id: voided.id, version: voided.version })),
+                    onError: () => toast('Не вдалося анулювати угоду'),
+                  },
+                );
               }}
             >
-              Видалити
+              Анулювати
             </Btn>
           </>
         }
       >
         {toDelete && (
           <div className="text-[13px]">
-            {toDelete.direction === 'sell' ? 'Продаж' : 'Купівля'} {num(dealUsdtNet(toDelete))} USDT на {uah(toDelete.uah)} від {new Date(toDelete.ts).toLocaleString('uk-UA')}. Ліміти й баланси карток буде перераховано.
+            {toDelete.direction === 'sell' ? 'Продаж' : 'Купівля'} {num(toDelete.usdtNet)} USDT на {uah(toDelete.uah)} від {new Date(toDelete.ts).toLocaleString('uk-UA')}. Угода зникне з журналу, ліміти й статистику буде перераховано. Дію можна скасувати.
           </div>
         )}
       </Modal>

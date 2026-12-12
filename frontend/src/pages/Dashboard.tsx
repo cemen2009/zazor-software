@@ -1,36 +1,53 @@
 import { useStored } from '../lib/useStored';
 import { useMemo, useState } from 'react';
 import { AlertTriangle, ArrowRight, Info, Plus } from 'lucide-react';
-import { useData, useUi } from '../lib/store';
-import { capital, groupLimits, limitGroups, limitTone, PERIODS, periodRange, prevRange, statsFor, worstTone, type Period } from '../lib/calc';
+import { useUi } from '../lib/store';
 import { bankColor, cardShort } from '../lib/banks';
-import { addDays, dateShort, num, signed, startOfDay, uah, WEEKDAYS } from '../lib/format';
-import { buildDemo } from '../lib/demo';
+import { addDays, dateShort, dayKey, num, signed, startOfDay, uah, WEEKDAYS } from '../lib/format';
 import { Btn, Kpi, Segmented, cx } from '../components/ui';
+import { PERIODS, useBalances, useCards, useSettings, useStats, useStatsSeries, type Period } from '../api/hooks';
+import { EMPTY_STATS } from '../api/convert';
 import type { Page } from '../components/Layout';
 
 export function Dashboard({ go }: { go: (p: Page) => void }) {
-  const { deals, cards, expenses, settings, replaceAll } = useData();
   const openDeal = useUi((s) => s.openDeal);
+  const settings = useSettings().data;
+  const cards = useCards().data ?? [];
+  const balances = useBalances().data;
+  const allCount = useStats('all').data?.current.count ?? 0;
   const [period, setPeriod] = useStored<Period>('dashboard.period', 'today');
   const [showDays, setShowDays] = useStored('dashboard.days', 7);
 
-  const rate = settings.usdtRate;
-  const [from, to] = periodRange(period);
-  const s = statsFor(deals, expenses, rate, from, to);
-  const pr = prevRange(period);
-  const prev = pr ? statsFor(deals, expenses, rate, pr[0], pr[1]) : null;
+  const rate = settings?.usdtRate ?? 0;
+  const startCapital = settings?.startCapital ?? 0;
+  const periodStats = useStats(period, true).data;
+  const s = periodStats?.current ?? EMPTY_STATS;
+  const prev = periodStats?.previous ?? null;
   const change = prev && prev.net && s.net !== null ? ((s.net - prev.net) / Math.abs(prev.net)) * 100 : null;
-  const cap = capital(cards, deals, expenses, settings);
 
+  // Server per-day series (local days): index 0 = today.
+  const today0 = startOfDay(new Date());
+  const series = useStatsSeries(dayKey(addDays(today0, -29)), dayKey(addDays(today0, 1))).data;
   const days = useMemo(() => {
-    const today = startOfDay(new Date());
+    const byDay = new Map((series ?? []).map((st) => [st.dateFrom, st]));
     return Array.from({ length: 30 }, (_, i) => {
-      const d = addDays(today, -i);
-      const st = statsFor(deals, expenses, rate, d, addDays(d, 1));
-      return { d, i, st };
+      const d = addDays(today0, -i);
+      return { d, i, st: byDay.get(dayKey(d)) ?? EMPTY_STATS };
     });
-  }, [deals, expenses, rate]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [series]);
+
+  const live = cards.filter((c) => c.status !== 'archived');
+  const balanceOf = new Map((balances?.cards ?? []).map((b) => [b.cardId, b.balance]));
+  const cap = {
+    total: balances?.total ?? 0,
+    onCards: balances?.onCards ?? 0,
+    frozen: balances?.frozen ?? 0,
+    onExchanges: balances?.onExchanges ?? 0,
+    exUsdt: balances?.exchangeUsdt ?? 0,
+    perExchange: balances?.exchanges ?? [],
+    perCard: live.map((card) => ({ card, balance: balanceOf.get(card.id) ?? card.balance })),
+  };
   const chart = days.slice(0, 14).reverse();
   const maxAbs = Math.max(1, ...chart.map((x) => Math.abs(x.st.net ?? 0)));
   const week = days.slice(0, 7);
@@ -39,20 +56,18 @@ export function Dashboard({ go }: { go: (p: Page) => void }) {
 
   // Заблоковані картки + групи лімітів (банк або ФОП), де ліміти впритул або перевищені
   const blockedCards = cards.filter((c) => c.status === 'blocked').map(cardShort);
-  const limitBanks = limitGroups(cards, (c) => c.status === 'active').filter(({ lead: c }) => {
-    const l = groupLimits(deals, cards, c, new Date(), settings.turnoverMode);
-    const t = worstTone(
-      limitTone(l.day.turnover, c.dailyLimit, c.warnPct),
-      limitTone(l.month.turnover, c.monthlyLimit, c.warnPct),
-      limitTone(l.day.ops, c.dailyOps, c.warnPct),
-      limitTone(l.month.ops, c.monthlyOps, c.warnPct),
-    );
-    return t === 'warn' || t === 'neg';
-  }).map((g) => g.label);
+  // Server-computed group tone: one entry per limit group of active cards.
+  const seenGroups = new Set<string>();
+  const limitBanks: string[] = [];
+  for (const c of cards) {
+    if (c.status !== 'active' || seenGroups.has(c.limitGroupId)) continue;
+    seenGroups.add(c.limitGroupId);
+    if (c.tone === 'warn' || c.tone === 'neg') limitBanks.push(c.isFop ? cardShort(c) : c.bank);
+  }
   const attention = [...blockedCards, ...limitBanks];
 
-  const empty = !deals.length && !cards.length;
-  const growth = settings.startCapital ? cap.total - settings.startCapital : 0;
+  const empty = !allCount && !cards.length && !!settings;
+  const growth = startCapital ? cap.total - startCapital : 0;
 
   return (
     <div className="mx-auto max-w-[1400px] space-y-3">
@@ -83,7 +98,6 @@ export function Dashboard({ go }: { go: (p: Page) => void }) {
             <Btn variant="primary" onClick={() => go('cards')}>
               <Plus size={14} /> Додати картки
             </Btn>
-            <Btn onClick={() => replaceAll(buildDemo())}>Завантажити демо-дані</Btn>
           </div>
         </div>
       )}
@@ -126,11 +140,11 @@ export function Dashboard({ go }: { go: (p: Page) => void }) {
           <div className="label">Робочий капітал</div>
           <div className="mt-1 text-[24px] font-semibold leading-8 num">{uah(cap.total)}</div>
           <div className="text-[12px] text-muted num">≈ {num(rate ? cap.total / rate : 0)} USDT за курсом {num(rate)}</div>
-          {settings.startCapital > 0 && (
+          {startCapital > 0 && (
             <div className="mt-1 text-[12px] num">
-              <span className="text-muted">Старт {uah(settings.startCapital)} · </span>
+              <span className="text-muted">Старт {uah(startCapital)} · </span>
               <span className={growth >= 0 ? 'text-pos' : 'text-neg'}>
-                Приріст {signed(growth, 0)} ₴ ({signed((growth / settings.startCapital) * 100, 1)}%)
+                Приріст {signed(growth, 0)} ₴ ({signed((growth / startCapital) * 100, 1)}%)
               </span>
             </div>
           )}
@@ -234,7 +248,7 @@ export function Dashboard({ go }: { go: (p: Page) => void }) {
         </div>
       </section>
 
-      {!deals.length && cards.length > 0 && (
+      {!allCount && cards.length > 0 && (
         <div className="text-center">
           <Btn variant="primary" onClick={() => openDeal()}><Plus size={14} /> Додати першу угоду</Btn>
         </div>

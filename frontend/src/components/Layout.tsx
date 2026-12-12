@@ -1,11 +1,12 @@
 import type { ReactNode } from 'react';
-import { CalendarDays, CreditCard, Flame, LayoutDashboard, LineChart, ListOrdered, Moon, Plus, Settings, Sun, Database } from 'lucide-react';
-import { useData, useUi } from '../lib/store';
-import { capital } from '../lib/calc';
-import { num, uah, todayKey, dayKey } from '../lib/format';
+import { CalendarDays, CreditCard, Flame, LayoutDashboard, LineChart, ListOrdered, LogOut, Moon, Plus, Settings, ShieldCheck, Sun } from 'lucide-react';
+import { useUi } from '../lib/store';
+import { num, uah } from '../lib/format';
+import { useAuth, useIsAdmin } from '../api/auth';
+import { useBalances, useCards, useSettings, useStats, useUpdateSettings } from '../api/hooks';
 import { cx } from './ui';
 
-export type Page = 'dashboard' | 'deals' | 'cards' | 'planner' | 'warmup' | 'settings';
+export type Page = 'dashboard' | 'deals' | 'cards' | 'planner' | 'warmup' | 'settings' | 'admin';
 
 const NAV: { id: Page | 'analytics'; label: string; icon: typeof LayoutDashboard }[] = [
   { id: 'dashboard', label: 'Дашборд', icon: LayoutDashboard },
@@ -16,6 +17,7 @@ const NAV: { id: Page | 'analytics'; label: string; icon: typeof LayoutDashboard
   { id: 'analytics', label: 'Аналітика', icon: LineChart },
   { id: 'settings', label: 'Налаштування', icon: Settings },
 ];
+const ADMIN_NAV = { id: 'admin' as const, label: 'Адмін', icon: ShieldCheck };
 
 export const PAGE_TITLES: Record<Page, string> = {
   dashboard: 'Дашборд',
@@ -24,15 +26,21 @@ export const PAGE_TITLES: Record<Page, string> = {
   planner: 'Планувальник',
   warmup: 'Прогрів банків',
   settings: 'Налаштування',
+  admin: 'Адміністрування',
 };
 
 export function Layout({ page, go, children }: { page: Page; go: (p: Page) => void; children: ReactNode }) {
-  const { cards, deals, expenses, settings, updateSettings } = useData();
   const openDeal = useUi((s) => s.openDeal);
-  const cap = capital(cards, deals, expenses, settings);
-  const today = todayKey();
-  const todayCount = deals.filter((d) => dayKey(new Date(d.ts)) === today).length;
-  const liveCards = cards.filter((c) => c.status !== 'archived').length;
+  const { me, logout } = useAuth();
+  const isAdmin = useIsAdmin();
+  const settings = useSettings().data;
+  const updateSettings = useUpdateSettings();
+  const capTotal = useBalances().data?.total ?? 0;
+  const dealCount = useStats('all').data?.current.count ?? 0;
+  const todayCount = useStats('today').data?.current.count ?? 0;
+  const liveCards = (useCards().data ?? []).filter((c) => c.status !== 'archived').length;
+  const usdtRate = settings?.usdtRate ?? 0;
+  const nav = isAdmin ? [...NAV, ADMIN_NAV] : NAV;
 
   return (
     <div className="flex h-full">
@@ -48,12 +56,12 @@ export function Layout({ page, go, children }: { page: Page; go: (p: Page) => vo
 
         <nav className="flex flex-col gap-0.5 p-2">
           <div className="label px-2 pb-1 pt-1">Термінал</div>
-          {NAV.map((n) => {
+          {nav.map((n) => {
             const Icon = n.icon;
             const disabled = n.id === 'analytics';
             const active = n.id === page;
             const badge =
-              n.id === 'deals' ? String(deals.length) : n.id === 'cards' ? `${liveCards}` : n.id === 'analytics' ? 'скоро' : null;
+              n.id === 'deals' ? String(dealCount) : n.id === 'cards' ? `${liveCards}` : n.id === 'analytics' ? 'скоро' : null;
             return (
               <button
                 key={n.id}
@@ -78,17 +86,17 @@ export function Layout({ page, go, children }: { page: Page; go: (p: Page) => vo
         <div className="mt-auto space-y-2 p-3">
           <button onClick={() => go('dashboard')} className="w-full cursor-pointer rounded-lg border border-line bg-bg p-2.5 text-left">
             <div className="label">Робочий капітал</div>
-            <div className="mt-0.5 text-[15px] font-semibold num">{uah(cap.total)}</div>
-            <div className="text-[11px] text-muted num">≈ {num(settings.usdtRate ? cap.total / settings.usdtRate : 0)} USDT</div>
+            <div className="mt-0.5 text-[15px] font-semibold num">{uah(capTotal)}</div>
+            <div className="text-[11px] text-muted num">≈ {num(usdtRate ? capTotal / usdtRate : 0)} USDT</div>
           </button>
           <div className="flex rounded border border-line bg-subtle p-0.5">
             {(['light', 'dark'] as const).map((t) => (
               <button
                 key={t}
-                onClick={() => updateSettings({ theme: t })}
+                onClick={() => settings && updateSettings.mutate({ ...settings, theme: t })}
                 className={cx(
                   'flex h-6 flex-1 cursor-pointer items-center justify-center gap-1 rounded-[3px] text-[12px]',
-                  settings.theme === t ? 'bg-surface border border-line text-ink' : 'text-muted',
+                  settings?.theme === t ? 'bg-surface border border-line text-ink' : 'text-muted',
                 )}
               >
                 {t === 'light' ? <Sun size={12} /> : <Moon size={12} />}
@@ -109,12 +117,19 @@ export function Layout({ page, go, children }: { page: Page; go: (p: Page) => vo
             <span className="font-medium text-ink">{PAGE_TITLES[page]}</span>
           </div>
           <span className="rounded border border-line bg-subtle px-2 py-0.5 text-[12px] num">
-            USDT: <b>{num(settings.usdtRate)} ₴</b>
+            USDT: <b>{num(usdtRate)} ₴</b>
           </span>
           <div className="ml-auto flex items-center gap-3">
-            <span className="hidden items-center gap-1 text-[12px] text-pos md:flex" title="Дані зберігаються в цьому браузері">
-              <Database size={13} /> Локальна база
+            <span className="hidden max-w-[220px] truncate text-[12px] text-muted md:inline" title={me?.email}>
+              {me?.displayName || me?.email}
             </span>
+            <button
+              onClick={() => void logout()}
+              title="Вийти"
+              className="inline-flex h-8 cursor-pointer items-center gap-1 rounded border border-line px-2 text-[12px] text-muted hover:text-ink"
+            >
+              <LogOut size={13} /> Вийти
+            </button>
             <span className="text-[12px] text-muted">Сьогодні: {todayCount} ордерів</span>
             <button
               onClick={() => openDeal()}

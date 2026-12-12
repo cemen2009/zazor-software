@@ -16,11 +16,18 @@ from app.config import Settings
 from app.db import create_database_engine, create_session_factory
 from app.errors import install_error_handlers
 from app.logging_config import configure_logging
+from app.modules.admin.router import router as admin_router
 from app.modules.auth.router import router as auth_router
+from app.modules.balances.router import router as balances_router
 from app.modules.cards.router import router as cards_router
 from app.modules.deals.router import router as deals_router
+from app.modules.imports.router import router as imports_router
+from app.modules.plans.router import router as plans_router
 from app.modules.settings.router import router as settings_router
+from app.modules.stats.router import router as stats_router
+from app.modules.warmup.router import router as warmup_router
 from app.security import dummy_password_hash
+from app.web import install_security, install_spa
 
 logger = logging.getLogger(__name__)
 
@@ -54,8 +61,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     install_error_handlers(app)
     app.include_router(auth_router)
     app.include_router(cards_router)
+    app.include_router(balances_router)
     app.include_router(deals_router)
     app.include_router(settings_router)
+    app.include_router(plans_router)
+    app.include_router(stats_router)
+    app.include_router(imports_router)
+    app.include_router(admin_router)
+    app.include_router(warmup_router)
 
     @app.middleware("http")
     async def request_id_middleware(
@@ -79,6 +92,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         return response
 
+    install_security(app, production=app_settings.environment == "prod")
+
     @app.get("/healthz", include_in_schema=True)
     async def healthz() -> JSONResponse:
         return JSONResponse({"status": "ok"})
@@ -92,4 +107,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return JSONResponse({"status": "unavailable"}, status_code=503)
         return JSONResponse({"status": "ok"})
 
+    # Last: the SPA catch-all must not shadow API or health routes.
+    install_spa(app, app_settings.static_dir)
     return app

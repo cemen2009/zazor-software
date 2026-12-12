@@ -15,6 +15,7 @@ def make_asyncpg_url(database_url: str) -> URL:
         url = url.set(drivername="postgresql+asyncpg")
     query = dict(url.query)
     query.pop("sslmode", None)
+    query.pop("channel_binding", None)  # libpq-only option (Neon adds it); asyncpg rejects it
     query["prepared_statement_cache_size"] = "0"
     return url.set(query=query)
 

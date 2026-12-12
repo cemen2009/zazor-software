@@ -93,38 +93,38 @@ Legend: **Dep** = prerequisite tasks · **AC** = acceptance criteria (all must p
 - Limit warnings may call a stub until T2.5 lands — then wire them (see T2.5 AC).
 - AC: validation tests (allocation sum mismatch, archived card, other user's card, transit with allocations, buy fee > amount); idempotency tests (same key same body → same response; different body → 422); optimistic-lock tests; voided deals hidden by default; authz matrix updated.
 
-### [ ] T2.5 Limits service
+### [x] T2.5 Limits service
 - Dep: T2.4, T2.1
 - SQL aggregation of group usage (day/month windows in user tz, FOP mode forced `in`, ops counting per allocation, exclude voided/transit, `excludeDealId`). Wire into `/cards` (`usage`, `tone`) and into `warnings[]` of preview/create/update.
 - AC: unit+integration tests covering: shared bank group across 2 cards, FOP separate, archived card still counted, mode in/out/both, month boundary & DST, edit-preview excluding the edited deal; single query per request for all cards (no N+1 — assert query count).
 
-### [ ] T2.6 Balances & capital
+### [x] T2.6 Balances & capital
 - Dep: T2.4
 - §8.6 implementation; `GET /balances`, `PUT /balances/exchanges/{platform}`; wire `balance` into `/cards`.
 - AC: tests prove: edits/voids of deals posted **before** the latest checkpoint don't change the balance; deals posted after do; expense rule uses `posted_at`; archived excluded from capital; frozen included.
 
-### [ ] T2.7 Warmup & expenses
+### [x] T2.7 Warmup & expenses
 - Dep: T2.3
 - `GET /warmup`, `PUT /warmup/cells` (atomic, replace-per-(date,bank) semantics, `null` clears, preserves `posted_at` of an existing row), `PUT /warmup/notes/{date}`, `/expenses` CRUD.
 - AC: atomicity test (one invalid cell → nothing written); idempotent re-PUT; balance and stats see changes; matrix updated.
 
-### [ ] T2.8 Planner
+### [x] T2.8 Planner
 - Dep: T2.4
 - `GET /plans?from&to` (cells + server-computed fact per §8.8), `PUT /plans/cells` (atomic; empty cell deletes).
 - AC: fact respects mode & FOP rule & voided deals & user tz; bulk atomicity; matrix updated.
 
-### [ ] T2.9 Stats
+### [x] T2.9 Stats
 - Dep: T2.4, T2.7, T2.1
 - `GET /stats` with period shortcuts + `from/to` + `compare` (§8.7); SQL aggregation + `Decimal` finish. Optional `GET /stats/series` only if T4.0 demands it.
 - AC: unit tests of formulas with hand-computed cases (incl. unclosed volume, no sells, warmup-only period → `net` negative, `net=null` when nothing); period boundary tests in `Europe/Kyiv`; `previous` window logic for `month` and rolling periods.
 
-### [ ] T2.10 Parity harness & demo seed JSON
+### [x] T2.10 Parity harness & demo seed JSON
 - Dep: T2.5, T2.6, T2.8, T2.9 (and T2.11 for loading)
 - `frontend/scripts/export-golden.ts`: builds several datasets (including `buildDemo()` and edge-case sets), runs the **old** `calc.ts` functions, writes `backend/tests/parity/golden.json` + the dataset inputs; also writes `backend/app/seed/demo.json` (from `buildDemo()`, with `number` fields stripped).
 - Backend parity tests load datasets via the import service and compare outputs (6 dp). Document regeneration in `backend/tests/parity/README.md`.
 - AC: parity tests green; datasets avoid §8.9 differences; any deliberate mismatch is listed with a reason in the README.
 
-### [ ] T2.11 Export & legacy import
+### [x] T2.11 Export & legacy import
 - Dep: T2.3–T2.8
 - `GET /export` (`zazor-export-v2`), `POST /import/legacy?dryRun&replace` per §12 incl. strict validation, id remapping, last4 derivation, `number` dropping, report with skipped items; wire `SEED_DEMO_DATA` in bootstrap (§6.3 step 3).
 - AC: round-trip test (export → import into fresh user → identical stats/balances); malformed/oversized/hostile JSON rejected with 422/413; `replace` semantics transactional; demo seeding idempotent.
@@ -133,7 +133,7 @@ Legend: **Dep** = prerequisite tasks · **AC** = acceptance criteria (all must p
 
 ## Phase 3 — Admin
 
-### [ ] T3.1 Admin API
+### [x] T3.1 Admin API
 - Dep: T1.4, T2.9
 - Endpoints in §9 (`/admin/*`): users list, deactivate/activate (revoke sessions; not self; not superadmin), user overview (aggregates only, audited), metrics (incl. `dbSizeBytes` via `pg_database_size(current_database())`, signups/day & deals/day for 30 d), audit list with filters.
 - AC: authz matrix covers all admin routes (user → 403, anonymous → 401); invariants tested (cannot deactivate self/superadmin); overview never returns raw deals/card identifiers; audit events emitted.
@@ -142,57 +142,57 @@ Legend: **Dep** = prerequisite tasks · **AC** = acceptance criteria (all must p
 
 ## Phase 4 — Frontend
 
-### [ ] T4.0 Inventory of derived values (analysis only, no UI changes)
+### [x] T4.0 Inventory of derived values (analysis only, no UI changes)
 - Dep: T0.1
 - Grep `frontend/src` for `useData(`, `calc` imports and `store` usage. Produce `docs/frontend-derived-values.md`: table *(page/component → value shown → current source in calc.ts/store → target endpoint/field)*. Flag anything not covered by §9 and add proposed endpoints to `DESIGN.md` §9/§16.
 - AC: every `calc.ts` export and every store selector used by pages is mapped; list of gaps with proposed API additions reviewed in PR.
 
-### [ ] T4.1 API client & types
+### [x] T4.1 API client & types
 - Dep: T2.3 (schema stable), T4.0
 - Add `openapi-typescript` + `openapi-fetch` + `@tanstack/react-query`. Script `npm run api:types` (reads `http://localhost:8000/api/v1/openapi.json` or a committed `backend/openapi.json`). Client with in-memory access token, single-flight refresh on 401, error mapping (problem+json → typed error), decimal-string → number boundary helpers, Vite `/api` proxy.
 - AC: `tsc` strict passes; unit tests (vitest) for refresh single-flight and error mapping; CI step regenerates types and fails on diff.
 
-### [ ] T4.2 Auth UI & guards
+### [x] T4.2 Auth UI & guards
 - Dep: T4.1, T1.3
 - Login/Register pages (Ukrainian), auth context (`me`, `permissions`), `useCan()`, gate in `App.tsx` (hash routing preserved), logout, session-expiry handling, cold-start banner (§11).
 - AC: manual script in PR description (register → login → refresh by waiting/expiring token → logout); no tokens in `localStorage`/`sessionStorage` (assert in a test); keyboard-accessible forms.
 
-### [ ] T4.3 Data layer swap (foundation)
+### [x] T4.3 Data layer swap (foundation)
 - Dep: T4.1, T4.2, T2.3
 - Replace domain data in `store.ts` by Query hooks; keep `useUi`. Introduce `src/api/hooks/*`. Remove `persist` of domain data. Do this page by page behind the following tasks; this task creates hooks + removes the global persisted store only after T4.4–T4.8 are done (final cleanup in T4.10).
 - AC: app compiles at every step; no page reads stale localStorage data.
 
-### [ ] T4.4 Cards page
+### [x] T4.4 Cards page
 - Dep: T4.3, T2.5, T2.6
 - Use `/cards` (limits, usage, balances from server), limit-group edits, archive instead of delete when `409`, no full-number input (last4 only; keep the formatting UX for last4), balance setting via endpoint, ETag handling.
 - AC: UI parity with before (visual diff reviewed), limit bars driven by server `usage/tone`.
 
-### [ ] T4.5 Deals & DealForm
+### [x] T4.5 Deals & DealForm
 - Dep: T4.3, T2.4
 - Deals list via cursor pagination; DealForm uses `/deals/preview` (debounced) + `Idempotency-Key`; show server warnings; void/restore replaces delete/undo toast.
 - AC: all validations come from the server (inline errors mapped from problem+json); no local fee/limit math remains in DealForm.
 
-### [ ] T4.6 Dashboard
+### [x] T4.6 Dashboard
 - Dep: T4.3, T2.9, T2.6
 - Use `/stats` (with `compare`), `/balances`; implement series endpoint if T4.0 flagged it.
 - AC: numbers match the old app on the demo dataset (checked against parity fixtures).
 
-### [ ] T4.7 Planner & Warmup
+### [x] T4.7 Planner & Warmup
 - Dep: T4.3, T2.7, T2.8
 - Optimistic cell edits + debounced bulk PUTs; client-side undo/redo via inverse operations (Ctrl+Z/Ctrl+Y preserved); range-fill and clear-range use bulk endpoints.
 - AC: rapid edits never lose data (test with fake timers); failed flush shows a toast and rolls back the cell; undo/redo works across flushes.
 
-### [ ] T4.8 Settings page
+### [x] T4.8 Settings page
 - Dep: T4.3, T2.11
 - Settings via API; Export; Import legacy with dry-run report then confirm (`replace` prompt); remove demo/reset buttons (§11).
 - AC: importing a real old export works end-to-end on a fresh account.
 
-### [ ] T4.9 Admin UI
+### [x] T4.9 Admin UI
 - Dep: T4.2, T3.1
 - New `admin` page (hash route) visible only with `admin:*` permissions: users table (activate/deactivate), metrics cards (+ DB size vs 1 GB), audit log table with filters. Reuse existing `ui.tsx` components.
 - AC: non-admin cannot see the nav item or load the route (guard + server 403); empty/loading/error states.
 
-### [ ] T4.10 Cleanup & hardening
+### [x] T4.10 Cleanup & hardening
 - Dep: T4.4–T4.9
 - Delete dead code (`calc.ts` parts replaced, old persist/migrations, demo.ts if unused by UI — keep the export script's own copy), remove `localStorage` domain data usage (UI prefs via `useStored` may stay), self-host Inter (`@fontsource/inter`) and drop Google Fonts links, update `frontend/README.md`.
 - AC: `grep -rn "zazor-data-v1"` only in migration-notice code (if any); `tsc`, build, lint green; bundle size reported in PR; CSP in §10 works without Google entries.
@@ -201,7 +201,7 @@ Legend: **Dep** = prerequisite tasks · **AC** = acceptance criteria (all must p
 
 ## Phase 5 — Packaging & deployment
 
-### [ ] T5.1 Static serving, SPA fallback, security headers
+### [x] T5.1 Static serving, SPA fallback, security headers
 - Dep: T0.2, T4.1
 - Serve `/app/static` (configurable `STATIC_DIR`) with caching rules and SPA fallback (§10); middleware for security headers and request limits.
 - AC: tests with a fake `static/` dir: `/` and `/#/cards` deep links serve `index.html`; `/api/v1/nope` → JSON 404; headers present; hashed asset caching header asserted.
@@ -210,16 +210,19 @@ Legend: **Dep** = prerequisite tasks · **AC** = acceptance criteria (all must p
 - Dep: T5.1
 - Multi-stage Dockerfile per §15; `docker compose` profile that runs app + Postgres; non-root; `.dockerignore`.
 - AC: `docker build .` succeeds; container starts against compose DB, runs migrations, `/readyz` 200, can register/login via curl, SPA loads.
+- Status: implemented (`Dockerfile`, `.dockerignore`, compose profile `app`); **not ticked** — `docker build` could not be run on the implementation machine (no Docker). Verify with `docker compose --profile app up --build`.
 
 ### [ ] T5.3 CI
 - Dep: T5.2
 - `.github/workflows/ci.yml`: jobs `backend` (uv, ruff, mypy, pytest with testcontainers), `frontend` (npm ci, tsc, vitest, build, API types up to date), `docker` (build only). Cache uv/npm. Required checks on `main`.
 - AC: green on a PR; failing lint/type/test blocks; run time < ~8 min.
+- Status: `.github/workflows/ci.yml` written (backend, frontend incl. type/OpenAPI drift checks, docker build); **not ticked** — needs a real PR run and required checks configured on `main`.
 
 ### [ ] T5.4 Render + Neon deployment & runbook
 - Dep: T5.3
 - `render.yaml` per §15; `docs/DEPLOY.md`: create Neon project (note pooled vs direct URLs), create Render service from Blueprint, set secrets (`SUPERADMIN_PASSWORD` generation advice), first login, rotating the password, verifying `/readyz`, cold-start expectations, backups (`pg_dump` command + `/export`), rollback, free-tier limit monitoring (admin metrics), Argon2 benchmark results from T1.2, how to disable registration (`REGISTRATION_ENABLED=false`).
 - AC: a human follows `DEPLOY.md` from scratch and reaches a working HTTPS deployment; superadmin can log in; demo data visible; no secrets in repo (`git grep` for the password/URL).
+- Status: `render.yaml` + full `docs/DEPLOY.md` runbook written; **not ticked** — AC requires a human deployment to Render/Neon and the Argon2 benchmark on Render.
 
 ---
 

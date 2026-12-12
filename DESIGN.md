@@ -99,8 +99,9 @@ Layering rule: `router → service → repo → models`. Routers contain no busi
 
 Backend: Python 3.12+, FastAPI, Uvicorn, SQLAlchemy 2 (async), asyncpg, Alembic, Pydantic v2 + pydantic-settings,
 argon2-cffi, PyJWT, python-multipart (not needed unless forms), `uv`, ruff, mypy (strict), pytest,
-pytest-asyncio, httpx, testcontainers[postgres].
-Frontend (additions only): `@tanstack/react-query`, `openapi-typescript`, `openapi-fetch`. Keep React 19 / Vite / Tailwind 4 / Zustand
+pytest-asyncio, httpx, testcontainers[postgres], `tzdata` (IANA zones for `zoneinfo` on Windows and slim images — data only).
+Frontend (additions only): `@tanstack/react-query`, `openapi-fetch`, `@fontsource/inter` (self-hosted font, T4.10); dev: `vitest`, `tsx` (parity script).
+`openapi-typescript` lives in its own tool folder `frontend/tools/openapi` because it needs the TypeScript 5 JS API while the app builds with TypeScript 7. Keep React 19 / Vite / Tailwind 4 / Zustand
 (Zustand remains for **UI** state only: toasts, modal open state, theme).
 No other new runtime dependencies without a written justification in the PR.
 
@@ -144,6 +145,7 @@ Browser ──HTTPS──► Render free Web Service (Docker)
 | `SEED_DEMO_DATA` | no | `true` → give superadmin the demo dataset if they have no data |
 | `DEFAULT_TIMEZONE` | no | `Europe/Kyiv` |
 | `LOG_LEVEL` | no | `INFO` |
+| `STATIC_DIR` | no | built SPA to serve (default `/app/static`; skipped if it has no `index.html`) |
 
 ---
 
@@ -324,7 +326,8 @@ total_fees_uah = sell_bank+buy_bank+(sell_ex+buy_ex)*conv
 ```
 Unclosed volume (|sell_qty − buy_qty|) does not contribute to profit. Aggregate in SQL (`SUM(uah_amount/price)` etc.), finish in Python `Decimal`.
 Periods: `today | yesterday | 7d | 30d | month | all` or explicit `from`/`to` dates. `compare=true` additionally returns `previous`:
-for non-month periods the same-length window immediately before; for `month`, the previous calendar month truncated to the same elapsed days.
+for non-month periods the same-length window immediately before; for `month`, the previous calendar month truncated to the same elapsed days (never past that month's end).
+`GET /stats/series?from&to` returns the same block per local day (max 400 days).
 
 ### 8.8 Planner & warmup
 - `plans`: one cell per `(date, card)`: `{amount, comment?, done?}`; a cell with `amount=0` and no comment is deleted.
@@ -356,27 +359,28 @@ mutable resources (`deal`, `card`, `limitGroup`) expose `version` and `ETag`; `P
 | `GET /healthz` (no prefix) / `GET /readyz` | none | readyz does `SELECT 1` |
 | `…/auth/*` | see §6 | |
 | `GET /settings` `PUT /settings` | `settings:read/write` | `usdtRate,startCapital,turnoverMode,makerPct,takerUsdt,platforms,theme` |
-| `GET /cards?includeArchived` | `cards:read` | each card embeds `limitGroup` + `usage{day,month}` + `balance` + `tone` |
+| `GET /cards?includeArchived` | `cards:read` | each card embeds `limitGroup` + `usage{day,month,tones{dayTurnover,monthTurnover,dayOps,monthOps}}` + `balance` + `tone` |
 | `POST /cards` | `cards:write` | body includes limits (creates/joins `limit_group`) and `initialBalance` (creates checkpoint) |
 | `GET /cards/{id}` `PATCH /cards/{id}` `DELETE /cards/{id}` | read/write | delete → `409` if has allocations |
 | `PUT /cards/{id}/balance` | `cards:write` | `{amount}` → new checkpoint |
 | `PATCH /limit-groups/{id}` | `cards:write` | `dailyLimit,monthlyLimit,dailyOps,monthlyOps,warnPct` |
-| `GET /deals` | `deals:read` | filters: `from,to,platform,direction,cardId,q,includeVoided`; cursor by `(ts desc,id)` |
+| `GET /deals` | `deals:read` | filters: `period` (or `from,to`), `platform,direction,settlement,cardId,q,includeVoided`; cursor by `(ts desc,id)`; `summary{count,sellCount,buyCount,uah,usdt,bankFees}` over the whole filtered set (§16.1) |
 | `POST /deals` | `deals:write` | returns deal + derived fields + `warnings[]` |
 | `POST /deals/preview` | `deals:read` | dry-run: derived fields + `warnings[]` + usage-after; **no write**; accepts optional `excludeDealId` |
 | `GET /deals/{id}` `PATCH /deals/{id}` | read/write | |
 | `POST /deals/{id}/void` `POST /deals/{id}/restore` | `deals:write` | |
-| `GET /balances` | `cards:read` | capital summary: per card, per exchange, totals |
-| `PUT /balances/exchanges/{platform}` | `settings:write` | `{usdt}` → checkpoint |
+| `GET /balances` | `cards:read` | capital summary: per card, per exchange (non-zero), totals, `usdtRate`, `startCapital` |
+| `PUT /balances/exchanges/{platform}` | `settings:write` | `{usdt}` → checkpoint; returns the summary |
 | `GET /warmup?from&to` | `warmup:read` | expenses + notes |
 | `PUT /warmup/cells` | `warmup:write` | atomic list `[{date,bank,amount\|null,category?,note?,cardId?}]` |
 | `PUT /warmup/notes/{date}` | `warmup:write` | `{note}` |
-| `GET/POST/DELETE /expenses` | `warmup:*` | generic CRUD (kept for existing UI flows) |
-| `GET /plans?from&to` | `plans:read` | `{cells,fact}` |
-| `PUT /plans/cells` | `plans:write` | atomic `[{date,cardId,cell\|null}]` |
+| `GET /expenses?from&to` `POST /expenses` `DELETE /expenses/{id}` | `warmup:*` | generic CRUD (kept for existing UI flows) |
+| `GET /plans?from&to` | `plans:read` | `{cells,fact,groupUsage}`; `groupUsage` = limit-group usage over the calendar month of `from` |
+| `PUT /plans/cells` | `plans:write` | atomic `[{date,cardId,cell\|null}]` → `204` |
 | `GET /stats?period\|from&to&compare` | `stats:read` | §8.7 |
+| `GET /stats/series?from&to` | `stats:read` | per-day blocks for the dashboard chart (§16.2) |
 | `GET /export` | `data:export` | full JSON of the user's data (new versioned format `zazor-export-v2`) |
-| `POST /import/legacy?dryRun&replace` | `data:import` | §12 |
+| `POST /import/legacy?dryRun&replace` | `data:import` | §12; also accepts a `zazor-export-v2` file and the raw persisted blob `{state,version}` |
 | `GET /admin/users` | `admin:users:read` | list + counts + last login |
 | `PATCH /admin/users/{id}` | `admin:users:write` | `{isActive}`; not self, not superadmin; revoke sessions on deactivate |
 | `GET /admin/users/{id}/overview` | `admin:data:read_any` | read-only aggregates; audited |
@@ -393,7 +397,7 @@ Any additional endpoint discovered in task T4.0 (frontend derived-value inventor
   `superadmin.password_rotated`, `deal.create|update|void|restore`, `card.create|update|delete|archive`, `import.legacy`, `admin.user_deactivated|activated`, `admin.user_overview_viewed`.
   Never log passwords/tokens. Login failures log the attempted email hash/trimmed, not the password.
 - **Logging:** JSON logs to stdout, request id middleware (`X-Request-ID`), no PII beyond email/user id.
-- **Security headers** (middleware): `Content-Security-Policy` (`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'`), `Strict-Transport-Security` (prod), `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, `Permissions-Policy` minimal. (If fonts are self-hosted in T4.10, drop the Google entries.)
+- **Security headers** (middleware, `app/web.py`): `Content-Security-Policy` (`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'` — fonts are self-hosted since T4.10), `Strict-Transport-Security` (prod), `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, `X-Frame-Options: DENY`, `Permissions-Policy` minimal. Unknown `/api/*` and other HTTP errors are problem+json.
 - **Static serving:** hashed assets `Cache-Control: public, max-age=31536000, immutable`; `index.html` `no-cache`; unknown non-`/api` paths → `index.html`; unknown `/api/*` → JSON `404`.
 - **Pagination/limits:** request body ≤ 5 MB (import) / 256 KB elsewhere; list `limit` ≤ 200.
 - **Concurrency:** optimistic locking via `version`; bulk cell endpoints are last-write-wins per cell (documented).
@@ -426,7 +430,8 @@ Mapping:
 - `cards`: drop `number` (derive `last4` if missing); build/join `limit_groups` (bank cards by canonical bank; FOP → own group; limits from the first non-archived card of the group); `balanceBase/balanceSetAt` → card checkpoint; `frozen/frozenReason` → `frozen_amount/frozen_reason`.
 - `deals`: `createdAt ?? ts` → `posted_at`; recompute `ex_fee_usdt` **from the stored `exFee`** (do not recompute from current settings); validate allocations sum (log & skip-with-report invalid deals, never silently alter amounts).
 - `settings.exchangeBalances` → exchange checkpoints; remaining settings → `user_settings`.
-- `expenses`, `plans`, `warmNotes` → direct.
+- `expenses`, `plans`, `warmNotes` → direct. Legacy expenses have no entry time: `posted_at` = end of the expense's local day (capped at import time), which reproduces the old "date ≥ checkpoint day" balance rule for imported data.
+- A `zazor-export-v2` file (from `GET /export`) is imported 1:1 (voided deals, checkpoint history and limit groups included) — this gives a lossless export → import round trip.
 - `canonicalBank` normalization applied (port `frontend/src/lib/banks.ts` alias logic to `domain/banks.py` with tests).
 - Behavior: `dryRun=true` returns a report `{cards, deals, expenses, plans, skipped:[{entity,id,reason}]}` without writing. If the user already has data, require `replace=true` (deletes the user's existing domain data in the same transaction). Everything in one transaction; audit `import.legacy`.
 - The same service seeds the demo dataset for the superadmin (`SEED_DEMO_DATA`), using a JSON generated from `buildDemo()` (task T2.10).
@@ -454,7 +459,7 @@ Mitigations already in the design: long random `SUPERADMIN_PASSWORD`, Argon2id c
 ## 14. Testing strategy (Definition of Done includes these)
 
 - **Unit** (`tests/unit`): all `domain/*` pure functions with table-driven cases, incl. edge cases (zero qty, FOP mode, month boundaries, DST transitions in `Europe/Kyiv`).
-- **Integration** (`tests/integration`): real Postgres via testcontainers (match Neon's major version), migrations applied once per session, each test in a rolled-back transaction or truncated schema. Cover every service happy path + failure path.
+- **Integration** (`tests/integration`): real Postgres via testcontainers (match Neon's major version; without Docker set `TEST_DATABASE_URL` to an empty disposable database), migrations applied once per session, each test in a rolled-back transaction or truncated schema. Cover every service happy path + failure path.
 - **Authz matrix** (`tests/authz`): §7.4. Includes cross-tenant access attempts and the superadmin invariants.
 - **Auth flow tests:** register→login→refresh→rotation→reuse detection→logout; password change revokes sessions; inactive user rejected; superadmin bootstrap idempotency & password rotation; registration cannot take `SUPERADMIN_EMAIL`.
 - **Parity tests** (`tests/parity`): a Node script (`frontend/scripts/export-golden.ts`, run with `tsx`/`vite-node`) feeds `buildDemo()`-style datasets through the **old** `calc.ts` (`computeStats`, `cardUsage`/`groupLimits`, `cardBalance`, `exchangeBalance`, `capital`, `factByCardDay`, `realPrice`) and writes `backend/tests/parity/golden.json`.
@@ -467,9 +472,9 @@ Mitigations already in the design: long random `SUPERADMIN_PASSWORD`, Argon2id c
 ## 15. Deployment artifacts
 
 ### Dockerfile (multi-stage, sketch)
-1. `node:22-alpine`: `WORKDIR /fe`, copy `frontend/`, `npm ci`, `npm run build` → `/fe/dist`.
+1. `node:22-slim` (glibc: the TypeScript 7 native compiler has no musl build): `WORKDIR /fe`, copy `frontend/`, `npm ci`, `npm run build` → `/fe/dist`.
 2. `python:3.12-slim`: install `uv`, `uv sync --frozen --no-dev` for `backend/`, copy `backend/` and `/fe/dist` → `/app/static`; non-root user; `ENV PORT=10000`;
-   `CMD ["sh","-c","alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT} --proxy-headers --forwarded-allow-ips='*'"]`.
+   `CMD ["sh","-c","alembic upgrade head && exec uvicorn app.main:create_app --factory --host 0.0.0.0 --port ${PORT} --proxy-headers --forwarded-allow-ips='*'"]`.
    Alembic uses `DATABASE_URL_DIRECT`; the app uses `DATABASE_URL`.
 
 ### `render.yaml` (sketch — verify field names against current Render Blueprint docs)

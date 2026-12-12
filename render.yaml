@@ -1,0 +1,21 @@
+# Render Blueprint (DESIGN §15). Verify field names against the current Render docs before use.
+services:
+  - type: web
+    name: zazor
+    runtime: docker
+    plan: free
+    region: frankfurt
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    autoDeployTrigger: checksPass
+    envVars:
+      - { key: ENV, value: prod }
+      - { key: JWT_SECRET, generateValue: true }
+      - { key: DATABASE_URL, sync: false }
+      - { key: DATABASE_URL_DIRECT, sync: false }
+      - { key: SUPERADMIN_EMAIL, sync: false }
+      - { key: SUPERADMIN_PASSWORD, sync: false }
+      - { key: SEED_DEMO_DATA, value: "true" }
+      - { key: REGISTRATION_ENABLED, value: "true" }
+      - { key: DEFAULT_TIMEZONE, value: Europe/Kyiv }
+      - { key: LOG_LEVEL, value: INFO }

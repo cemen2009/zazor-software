@@ -1,6 +1,6 @@
 import { useEffect, useRef, type ReactNode, type InputHTMLAttributes, type ButtonHTMLAttributes } from 'react';
 import { X } from 'lucide-react';
-import type { Tone } from '../lib/calc';
+import type { Tone } from '../api/convert';
 import { useUi } from '../lib/store';
 
 export const cx = (...c: (string | false | null | undefined)[]) => c.filter(Boolean).join(' ');

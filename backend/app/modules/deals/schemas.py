@@ -1,12 +1,13 @@
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Literal
 from uuid import UUID
 
 from pydantic import Field, field_validator
 
 from app.domain.fees import CustomFeeUnit, Direction, ExchangeFeeMode, Settlement
-from app.modules.settings.schemas import CamelModel, DecimalString
+from app.modules.cards.schemas import UsageWindowResponse
+from app.modules.settings.schemas import CamelModel, DecimalOut, DecimalString
 
 
 class AllocationInput(CamelModel):
@@ -65,19 +66,42 @@ class DealPatch(CamelModel):
 
 class DealAllocationResponse(CamelModel):
     card_id: UUID
-    amount: Decimal
-    fee: Decimal
+    amount: DecimalOut
+    fee: DecimalOut
+
+
+LimitWarningCode = Literal[
+    "LIMIT_DAILY_TURNOVER",
+    "LIMIT_MONTHLY_TURNOVER",
+    "LIMIT_DAILY_OPS",
+    "LIMIT_MONTHLY_OPS",
+]
+
+
+class LimitWarningResponse(CamelModel):
+    code: LimitWarningCode
+    limit_group_id: UUID
+    used: DecimalOut
+    limit: DecimalOut
+    pct: DecimalOut
+    tone: Literal["warn", "neg"]
+
+
+class GroupUsageResponse(CamelModel):
+    limit_group_id: UUID
+    day: UsageWindowResponse
+    month: UsageWindowResponse
 
 
 class DealDerived(CamelModel):
-    qty_usdt: Decimal
-    ex_fee_usdt: Decimal
-    bank_fees: Decimal
-    usdt_net: Decimal
-    uah_net: Decimal
-    real_price: Decimal
-    warnings: list[dict[str, Any]] = Field(default_factory=list)
-    usage_after: dict[str, Any] | None = None
+    qty_usdt: DecimalOut
+    ex_fee_usdt: DecimalOut
+    bank_fees: DecimalOut
+    usdt_net: DecimalOut
+    uah_net: DecimalOut
+    real_price: DecimalOut
+    warnings: list[LimitWarningResponse] = Field(default_factory=list)
+    usage_after: list[GroupUsageResponse] | None = None
 
 
 class DealResponse(DealDerived):
@@ -85,10 +109,10 @@ class DealResponse(DealDerived):
     ts: datetime
     platform: str
     direction: Direction
-    uah_amount: Decimal
-    price: Decimal
+    uah_amount: DecimalOut
+    price: DecimalOut
     ex_fee_mode: ExchangeFeeMode
-    ex_fee_custom: Decimal
+    ex_fee_custom: DecimalOut
     ex_fee_custom_unit: CustomFeeUnit
     settlement: Settlement
     allocations: list[DealAllocationResponse]
@@ -106,6 +130,18 @@ class DealPreviewResponse(DealInput, DealDerived):
     pass
 
 
+class DealListSummary(CamelModel):
+    """Totals over the whole filtered set (not just the current page)."""
+
+    count: int
+    sell_count: int
+    buy_count: int
+    uah: DecimalOut
+    usdt: DecimalOut
+    bank_fees: DecimalOut
+
+
 class DealListResponse(CamelModel):
     items: list[DealResponse]
     next_cursor: str | None
+    summary: DealListSummary

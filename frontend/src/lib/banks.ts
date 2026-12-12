@@ -1,4 +1,10 @@
-import type { Card } from './types';
+/** Anything that looks like a card for labels (API view model or legacy type). */
+export interface CardLike {
+  bank: string;
+  nickname: string;
+  last4: string;
+  isFop: boolean;
+}
 
 /**
  * Банки для вибору. Колір = основний колір застосунку / бренду банку (приблизно).
@@ -137,9 +143,9 @@ export const formatAccount = (raw: string) => normalizeAccount(raw).replace(/(.{
 
 export const last4Of = (raw: string) => normalizeAccount(raw).slice(-4);
 
-export const cardLabel =(c: Card) =>
+export const cardLabel = (c: CardLike) =>
   `${c.isFop ? 'ФОП ' : ''}${c.bank}${c.nickname ? ' ' + c.nickname : ''} ••${c.last4}`;
-export const cardShort = (c: Card) => `${c.isFop ? 'ФОП ' : ''}${c.bank} ••${c.last4}`;
+export const cardShort = (c: CardLike) => `${c.isFop ? 'ФОП ' : ''}${c.bank} ••${c.last4}`;
 
 /** Комісія банку: відсоток від суми + фіксована частина (якщо сума > 0). */
 export const feeFor = (amount: number, pct: number, fixed = 0) =>

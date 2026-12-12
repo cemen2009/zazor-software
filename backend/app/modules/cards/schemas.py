@@ -1,11 +1,11 @@
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Literal
 from uuid import UUID
 
 from pydantic import Field, field_validator
 
-from app.modules.settings.schemas import CamelModel, DecimalString
+from app.modules.settings.schemas import CamelModel, DecimalOut, DecimalString
 
 CardStatus = Literal["active", "paused", "blocked", "archived"]
 LimitKind = Literal["bank", "fop"]
@@ -69,12 +69,30 @@ class LimitGroupResponse(CamelModel):
     id: UUID
     kind: LimitKind
     bank: str
-    daily_limit: Decimal
-    monthly_limit: Decimal
+    daily_limit: DecimalOut
+    monthly_limit: DecimalOut
     daily_ops: int
     monthly_ops: int
     warn_pct: int
     version: int
+
+
+class UsageWindowResponse(CamelModel):
+    turnover: DecimalOut
+    ops: int
+
+
+class UsageTonesResponse(CamelModel):
+    day_turnover: Tone
+    month_turnover: Tone
+    day_ops: Tone
+    month_ops: Tone
+
+
+class CardUsageResponse(CamelModel):
+    day: UsageWindowResponse
+    month: UsageWindowResponse
+    tones: UsageTonesResponse
 
 
 class CardResponse(CamelModel):
@@ -85,17 +103,17 @@ class CardResponse(CamelModel):
     is_fop: bool
     status: CardStatus
     block_reason: str | None
-    frozen_amount: Decimal
+    frozen_amount: DecimalOut
     frozen_reason: str | None
-    max_single: Decimal | None
-    default_fee_pct: Decimal
-    default_fee_fixed: Decimal
+    max_single: DecimalOut | None
+    default_fee_pct: DecimalOut
+    default_fee_fixed: DecimalOut
     notes: str | None
     version: int
     created_at: datetime
     limit_group: LimitGroupResponse
-    balance: Decimal | None = None
-    usage: dict[str, Any] | None = None
+    balance: DecimalOut | None = None
+    usage: CardUsageResponse | None = None
     tone: Tone | None = None
 
 

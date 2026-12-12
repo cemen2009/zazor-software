@@ -14,6 +14,12 @@ from app.modules.rbac.models import Role, UserRole
 from app.modules.users.models import User
 
 ACTORS = ("anonymous", "user_A", "user_B", "superadmin")
+# Routes acting on the caller's own data only: anonymous is rejected, everyone else succeeds.
+OWNED_COLLECTION = {"anonymous": 401, "user_A": 200, "user_B": 200, "superadmin": 200}
+# user_A mutates their own object (204); everyone else gets 404 (no existence leak).
+# Admin routes: anonymous 401, regular users 403, only the superadmin succeeds.
+ADMIN_ONLY = {"anonymous": 401, "user_A": 403, "user_B": 403, "superadmin": 200}
+OWNED_OBJECT_NO_CONTENT = {"anonymous": 401, "user_A": 204, "user_B": 404, "superadmin": 404}
 MATRIX: dict[tuple[str, str], dict[str, int]] = {
     ("GET", "/healthz"): {actor: 200 for actor in ACTORS},
     ("GET", "/readyz"): {actor: 200 for actor in ACTORS},
@@ -139,7 +145,39 @@ MATRIX: dict[tuple[str, str], dict[str, int]] = {
         "user_B": 404,
         "superadmin": 404,
     },
+    ("GET", "/api/v1/balances"): OWNED_COLLECTION,
+    ("PUT", "/api/v1/balances/exchanges/{platform}"): OWNED_COLLECTION,
+    ("GET", "/api/v1/warmup"): OWNED_COLLECTION,
+    ("PUT", "/api/v1/warmup/cells"): OWNED_COLLECTION,
+    ("PUT", "/api/v1/warmup/notes/{day}"): OWNED_COLLECTION,
+    ("GET", "/api/v1/expenses"): OWNED_COLLECTION,
+    ("POST", "/api/v1/expenses"): {
+        **OWNED_COLLECTION,
+        "user_A": 201,
+        "user_B": 201,
+        "superadmin": 201,
+    },
+    ("DELETE", "/api/v1/expenses/{expense_id}"): OWNED_OBJECT_NO_CONTENT,
+    ("GET", "/api/v1/plans"): OWNED_COLLECTION,
+    ("GET", "/api/v1/stats"): OWNED_COLLECTION,
+    ("GET", "/api/v1/admin/users"): ADMIN_ONLY,
+    ("PATCH", "/api/v1/admin/users/{user_id}"): ADMIN_ONLY,
+    ("GET", "/api/v1/admin/users/{user_id}/overview"): ADMIN_ONLY,
+    ("GET", "/api/v1/admin/metrics"): ADMIN_ONLY,
+    ("GET", "/api/v1/admin/audit"): ADMIN_ONLY,
+    ("GET", "/api/v1/export"): OWNED_COLLECTION,
+    ("POST", "/api/v1/import/legacy"): OWNED_COLLECTION,
+    ("GET", "/api/v1/stats/series"): OWNED_COLLECTION,
+    ("PUT", "/api/v1/plans/cells"): {
+        **OWNED_COLLECTION,
+        "user_A": 204,
+        "user_B": 404,
+        "superadmin": 404,
+    },
 }
+
+
+EXPENSE = {"date": "2025-01-02", "bank": "Monobank", "amount": "5.00", "category": "retail"}
 
 
 @dataclass(frozen=True)
@@ -475,6 +513,76 @@ async def request_route_status(
                 path,
                 headers=request_headers,
                 json={"warnPct": 80},
+            )
+        elif path == "/api/v1/balances":
+            response = await client.get(path, headers=headers)
+        elif path == "/api/v1/balances/exchanges/{platform}":
+            response = await client.put(
+                "/api/v1/balances/exchanges/Binance", headers=headers, json={"usdt": "10"}
+            )
+        elif path == "/api/v1/warmup" or (path == "/api/v1/expenses" and method == "GET"):
+            response = await client.get(path, headers=headers)
+        elif path == "/api/v1/warmup/cells":
+            response = await client.put(
+                path,
+                headers=headers,
+                json=[{"date": "2025-01-02", "bank": "Monobank", "amount": "10.00"}],
+            )
+        elif path == "/api/v1/warmup/notes/{day}":
+            response = await client.put(
+                "/api/v1/warmup/notes/2025-01-02", headers=headers, json={"note": "matrix"}
+            )
+        elif path == "/api/v1/expenses":
+            response = await client.post(path, headers=headers, json=EXPENSE)
+        elif path == "/api/v1/expenses/{expense_id}":
+            target = actors["user_A"]
+            # Always target a fresh expense owned by user_A.
+            login_a = await client.post(
+                "/api/v1/auth/login", json={"email": target.email, "password": target.password}
+            )
+            owner_headers = {"Authorization": f"Bearer {login_a.json()['accessToken']}"}
+            created = await client.post("/api/v1/expenses", headers=owner_headers, json=EXPENSE)
+            response = await client.delete(
+                f"/api/v1/expenses/{created.json()['id']}", headers=headers
+            )
+        elif path in {"/api/v1/admin/users", "/api/v1/admin/metrics", "/api/v1/admin/audit"}:
+            response = await client.get(path, headers=headers)
+        elif path.startswith("/api/v1/admin/users/{user_id}"):
+            # Target a throwaway user so activation changes never affect the matrix actors.
+            target = await client.post(
+                "/api/v1/auth/register",
+                json={
+                    "email": f"admin-target-{uuid4().hex}@example.test",
+                    "password": "pw-123456789",
+                },
+            )
+            concrete = path.replace("{user_id}", target.json()["user"]["id"])
+            if method == "PATCH":
+                response = await client.patch(concrete, headers=headers, json={"isActive": True})
+            else:
+                response = await client.get(concrete, headers=headers)
+        elif path == "/api/v1/export":
+            response = await client.get(path, headers=headers)
+        elif path == "/api/v1/import/legacy":
+            response = await client.post(
+                path, headers=headers, params={"dryRun": "true"}, json={"cards": []}
+            )
+        elif path == "/api/v1/stats":
+            response = await client.get(path, headers=headers, params={"period": "30d"})
+        elif path == "/api/v1/stats/series":
+            response = await client.get(
+                path, headers=headers, params={"from": "2025-01-01", "to": "2025-01-08"}
+            )
+        elif path == "/api/v1/plans":
+            response = await client.get(
+                path, headers=headers, params={"from": "2025-01-01", "to": "2025-02-01"}
+            )
+        elif path == "/api/v1/plans/cells":
+            # Writing a plan cell onto user_A's card: only user_A may do it.
+            response = await client.put(
+                path,
+                headers=headers,
+                json=[{"date": "2025-01-05", "cardId": card_id, "cell": {"amount": "100.00"}}],
             )
         else:
             raise AssertionError(f"No request builder for {method} {path}")

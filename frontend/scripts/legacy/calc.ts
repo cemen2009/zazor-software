@@ -1,6 +1,7 @@
+/** FROZEN COPY of the pre-backend client logic. Used only as the parity oracle (scripts/export-golden.ts). */
 import type { Card, Deal, Direction, ExFeeMode, Expense, Settings, TurnoverMode } from './types';
-import { addDays, dayKey, startOfDay, startOfMonth } from './format';
-import { canonicalBank } from './banks';
+import { addDays, dayKey, startOfDay, startOfMonth } from '../../src/lib/format';
+import { canonicalBank } from '../../src/lib/banks';
 
 // ---------- Одна угода ----------
 

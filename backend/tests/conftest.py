@@ -1,3 +1,4 @@
+import os
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
@@ -23,10 +24,17 @@ from app.main import create_app
 from app.modules.rbac.catalog import seed_rbac
 
 testcontainers_config.ryuk_disabled = True
+# Tests must not pick up a developer's local .env (cookie flags, superadmin, demo seed...).
+Settings.model_config["env_file"] = None
 
 
 @pytest.fixture(scope="session")
 def postgres_database_url() -> Iterator[str]:
+    # Escape hatch for machines without Docker: point at an empty, disposable database.
+    external_url = os.environ.get("TEST_DATABASE_URL")
+    if external_url:
+        yield external_url
+        return
     with PostgresContainer(
         "postgres:17-alpine",
         username="zazor_test",

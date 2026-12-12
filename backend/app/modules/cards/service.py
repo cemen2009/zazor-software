@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.deps import CurrentUser
 from app.domain.banks import canonical_bank
 from app.domain.limits import TurnoverMode
+from app.domain.money import quantize_uah
 from app.errors import (
     ConflictError,
     NotFoundError,
@@ -15,21 +16,36 @@ from app.errors import (
     PreconditionRequiredError,
 )
 from app.modules.audit.service import record
+from app.modules.balances.service import card_balances
 from app.modules.cards import repo
-from app.modules.cards.limits import GroupUsage, aggregate_group_usage, card_usage_tone
+from app.modules.cards.limits import (
+    GroupUsage,
+    aggregate_group_usage,
+    card_usage_tone,
+    metric_tones,
+)
 from app.modules.cards.models import Card, LimitGroup
 from app.modules.cards.schemas import (
     BalanceUpdate,
     CardCreate,
     CardPatch,
     CardResponse,
+    CardUsageResponse,
     LimitGroupPatch,
     LimitGroupResponse,
+    UsageTonesResponse,
+    UsageWindowResponse,
 )
 from app.modules.settings.repo import get_settings
 
 
-def _card_response(card: Card, group: LimitGroup, usage: GroupUsage) -> CardResponse:
+def _card_response(
+    card: Card,
+    group: LimitGroup,
+    usage: GroupUsage,
+    balance: Decimal,
+) -> CardResponse:
+    tones = metric_tones(usage, group)
     return CardResponse(
         id=card.id,
         bank=card.bank,
@@ -47,13 +63,21 @@ def _card_response(card: Card, group: LimitGroup, usage: GroupUsage) -> CardResp
         version=card.version,
         created_at=card.created_at,
         limit_group=LimitGroupResponse.model_validate(group),
-        balance=None,
-        usage={
-            "day": {"turnover": usage.day.turnover, "ops": usage.day.ops},
-            "month": {"turnover": usage.month.turnover, "ops": usage.month.ops},
-        },
+        balance=quantize_uah(balance),
+        usage=CardUsageResponse(
+            day=UsageWindowResponse(turnover=quantize_uah(usage.day.turnover), ops=usage.day.ops),
+            month=UsageWindowResponse(
+                turnover=quantize_uah(usage.month.turnover), ops=usage.month.ops
+            ),
+            tones=UsageTonesResponse(
+                day_turnover=tones[0], month_turnover=tones[1], day_ops=tones[2], month_ops=tones[3]
+            ),
+        ),
         tone=card_usage_tone(usage, group),
     )
+
+
+ZERO = Decimal("0")
 
 
 def _require_version(if_match: str | None, version: int) -> None:
@@ -67,12 +91,14 @@ def _require_version(if_match: str | None, version: int) -> None:
         raise PreconditionFailedError()
 
 
-async def list_cards(
+async def _build_responses(
     session: AsyncSession,
     user: CurrentUser,
-    include_archived: bool,
+    rows: list[tuple[Card, LimitGroup]],
 ) -> list[CardResponse]:
-    rows = await repo.list_cards(session, user.id, include_archived)
+    """Embed usage/tone for all cards with a single aggregate query over every group."""
+    if not rows:
+        return []
     settings = await get_settings(session, user.id)
     if settings is None:
         raise RuntimeError("User settings are missing")
@@ -85,18 +111,35 @@ async def list_cards(
         timezone_name=user.timezone,
         mode=cast(TurnoverMode, settings.turnover_mode),
     )
+    balances = await card_balances(session, user.id, {card.id for card, _ in rows})
     return [
-        _card_response(card, group, usage_by_group[group.id])
+        _card_response(card, group, usage_by_group[group.id], balances.get(card.id, ZERO))
         for card, group in rows
     ]
 
 
-async def get_card(session: AsyncSession, user: CurrentUser, card_id: UUID) -> CardResponse:
+async def list_cards(
+    session: AsyncSession,
+    user: CurrentUser,
+    include_archived: bool,
+) -> list[CardResponse]:
+    rows = await repo.list_cards(session, user.id, include_archived)
+    return await _build_responses(session, user, rows)
+
+
+async def _single_response(
+    session: AsyncSession,
+    user: CurrentUser,
+    card_id: UUID,
+) -> CardResponse:
     row = await repo.get_card(session, user.id, card_id)
     if row is None:
         raise NotFoundError("card_not_found", "Card not found")
-    usage = (await list_cards(session, user, include_archived=True))
-    return next(card for card in usage if card.id == card_id)
+    return (await _build_responses(session, user, [row]))[0]
+
+
+async def get_card(session: AsyncSession, user: CurrentUser, card_id: UUID) -> CardResponse:
+    return await _single_response(session, user, card_id)
 
 
 async def create_card(
@@ -138,9 +181,7 @@ async def create_card(
         target_id=str(card.id),
     )
     await session.commit()
-    await session.refresh(card)
-    await session.refresh(group)
-    return _card_response(card, group, GroupUsage(day=Usage(Decimal("0"), 0), month=Usage(Decimal("0"), 0)))
+    return await _single_response(session, user, card.id)
 
 
 async def patch_card(
@@ -153,7 +194,7 @@ async def patch_card(
     row = await repo.get_card(session, user.id, card_id, for_update=True)
     if row is None:
         raise NotFoundError("card_not_found", "Card not found")
-    card, group = row
+    card, _group = row
     _require_version(if_match, card.version)
     for field, value in body.model_dump(exclude_unset=True).items():
         if field != "status" or value is not None:
@@ -167,9 +208,7 @@ async def patch_card(
         target_id=str(card.id),
     )
     await session.commit()
-    await session.refresh(card)
-    cards = await list_cards(session, user, include_archived=True)
-    return next(updated for updated in cards if updated.id == card_id)
+    return await _single_response(session, user, card_id)
 
 
 async def delete_card(
@@ -206,13 +245,12 @@ async def set_card_balance(
     row = await repo.get_card(session, user.id, card_id, for_update=True)
     if row is None:
         raise NotFoundError("card_not_found", "Card not found")
-    card, group = row
+    card, _group = row
     _require_version(if_match, card.version)
     await repo.add_balance_checkpoint(session, user.id, card.id, body.amount)
     card.version += 1
     await session.commit()
-    await session.refresh(card)
-    return _card_response(card, group)
+    return await _single_response(session, user, card_id)
 
 
 async def patch_limit_group(

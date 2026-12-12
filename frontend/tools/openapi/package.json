@@ -1,0 +1,9 @@
+{
+  "name": "zazor-openapi-tools",
+  "private": true,
+  "description": "Isolated generator for src/api/schema.d.ts: openapi-typescript needs the TypeScript 5 JS API, while the app itself builds with TypeScript 7.",
+  "devDependencies": {
+    "openapi-typescript": "^7.13.0",
+    "typescript": "^5.9.3"
+  }
+}

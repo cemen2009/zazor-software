@@ -5,6 +5,8 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Header, Query, Response, status
 
 from app.deps import CurrentUser, SessionDep, require
+from app.domain.fees import Direction, Settlement
+from app.domain.time import Period
 from app.modules.deals import service
 from app.modules.deals.schemas import (
     DealCreate,
@@ -25,8 +27,10 @@ async def list_deals(
     user: DealsReadUser,
     from_ts: Annotated[datetime | None, Query(alias="from")] = None,
     to_ts: Annotated[datetime | None, Query(alias="to")] = None,
+    period: Period | None = None,
     platform: str | None = None,
-    direction: str | None = None,
+    direction: Direction | None = None,
+    settlement: Settlement | None = None,
     card_id: Annotated[UUID | None, Query(alias="cardId")] = None,
     query: Annotated[str | None, Query(alias="q")] = None,
     include_voided: Annotated[bool, Query(alias="includeVoided")] = False,
@@ -38,8 +42,10 @@ async def list_deals(
         user,
         from_ts=from_ts,
         to_ts=to_ts,
+        period=period,
         platform=platform,
         direction=direction,
+        settlement=settlement,
         card_id=card_id,
         query=query,
         include_voided=include_voided,

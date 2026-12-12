@@ -15,5 +15,24 @@ services:
       timeout: 3s
       retries: 10
 
+  # Local smoke test of the production image: `docker compose --profile app up --build`
+  app:
+    profiles: ["app"]
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      ENV: local
+      DATABASE_URL: postgresql+asyncpg://zazor:zazor@db:5432/zazor
+      DATABASE_URL_DIRECT: postgresql+asyncpg://zazor:zazor@db:5432/zazor
+      JWT_SECRET: local-compose-secret-change-me-0123456789
+      COOKIE_SECURE: "false"
+      SUPERADMIN_EMAIL: admin@zazor.local
+      SUPERADMIN_PASSWORD: ${SUPERADMIN_PASSWORD:-local-compose-admin-password}
+      SEED_DEMO_DATA: "true"
+    ports:
+      - "10000:10000"
+
 volumes:
   zazor-postgres-data:

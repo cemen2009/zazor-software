@@ -1,10 +1,15 @@
 import { useStored } from '../lib/useStored';
 import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
 import { Archive, ChevronRight, MoreHorizontal, Pause, Pencil, Play, Plus, Search, Trash2 } from 'lucide-react';
-import { useData, useUi } from '../lib/store';
-import type { Card, CardStatus, ExpenseCategory } from '../lib/types';
-import { bankLimitCard, cardBalance, groupLimits, limitKey, limitTone } from '../lib/calc';
-import { accountKind, bankColor, cardLabel, feeFor, formatAccount, last4Of, normalizeAccount } from '../lib/banks';
+import { useUi } from '../lib/store';
+import { bankColor, canonicalBank, cardLabel, feeFor } from '../lib/banks';
+import { ApiError } from '../api/client';
+import { dec, money, type CardVM, type Tone } from '../api/convert';
+import { useCardMutations, useCards, useExpenseMutations, useSettings } from '../api/hooks';
+
+type Card = CardVM;
+type CardStatus = CardVM['status'];
+type ExpenseCategory = 'retail' | 'utility' | 'topup' | 'other';
 import { BankPicker } from '../components/BankPicker';
 import { inputNum, num, parseNum, todayKey, uah } from '../lib/format';
 import { Badge, BankDot, Bar, Btn, Empty, Field, IconBtn, Kpi, Modal, NumInput, Segmented, Select, SlideOver, TextArea, TextInput, cx, toneTextCls, useHotkeySave } from '../components/ui';
@@ -15,7 +20,9 @@ const STATUS_TONE = { active: 'pos', paused: 'none', blocked: 'neg', archived: '
 const COLLAPSE_KEY = 'zazor-collapsed-banks';
 
 export function Cards() {
-  const { cards, deals, expenses, settings, updateCard } = useData();
+  const cards = useCards().data ?? [];
+  const { patch } = useCardMutations();
+  const updateCard = (c: Card, body: { status: CardStatus }) => patch.mutate({ card: c, body });
   const toast = useUi((s) => s.toast);
   const [filter, setFilter] = useStored<'all' | CardStatus>('cards.filter', 'all');
   const [q, setQ] = useState('');
@@ -42,17 +49,14 @@ export function Cards() {
       return next;
     });
 
-  const now = new Date();
+  // Usage, tones and balances are computed by the server (shared per limit group).
   const rows = useMemo(
     () =>
       cards.map((c) => {
-        // Картки банку — спільні ліміти; рахунок ФОП — свої, рахуються на вхід
-        const lim = groupLimits(deals, cards, c, now, settings.turnoverMode);
-        const balance = cardBalance(c, deals, expenses);
-        return { c, lim, balance, monthLeft: c.monthlyLimit - lim.month.turnover, dayLeft: c.dailyLimit - lim.day.turnover };
+        const lim = c.usage;
+        return { c, lim, balance: c.balance, monthLeft: c.monthlyLimit - lim.month.turnover, dayLeft: c.dailyLimit - lim.day.turnover };
       }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [cards, deals, expenses, settings.turnoverMode],
+    [cards],
   );
 
   const live = rows.filter((r) => r.c.status !== 'archived');
@@ -70,8 +74,8 @@ export function Cards() {
     const seen = new Set<string>();
     let sum = 0;
     for (const r of rows) {
-      if (r.c.status !== 'active' || seen.has(limitKey(r.c))) continue;
-      seen.add(limitKey(r.c));
+      if (r.c.status !== 'active' || seen.has(r.c.limitGroupId)) continue;
+      seen.add(r.c.limitGroupId);
       sum += Math.max(0, Math.min(r.dayLeft, r.monthLeft));
     }
     return sum;
@@ -83,8 +87,7 @@ export function Cards() {
     .filter(
       (r) =>
         !qq ||
-        `${r.c.bank} ${r.c.nickname} ${r.c.last4}`.toLowerCase().includes(qq) ||
-        (r.c.number ?? '').toLowerCase().includes(normalizeAccount(qq).toLowerCase()),
+        `${r.c.bank} ${r.c.nickname} ${r.c.last4}`.toLowerCase().includes(qq),
     )
     .sort((a, b) =>
       sort === 'balance' ? b.balance - a.balance : sort === 'left' ? b.monthLeft - a.monthLeft : cardLabel(a.c).localeCompare(cardLabel(b.c)),
@@ -94,7 +97,7 @@ export function Cards() {
   // ФОП не входить у групу банку: у нього свої ліміти
   const groups: { key: string; bank: string; items: typeof shown }[] = [];
   for (const r of shown) {
-    const key = limitKey(r.c);
+    const key = r.c.limitGroupId;
     const g = groups.find((x) => x.key === key);
     if (g) g.items.push(r);
     else groups.push({ key, bank: r.c.bank, items: [r] });
@@ -133,7 +136,7 @@ export function Cards() {
         />
         <div className="relative w-64 max-w-full">
           <Search size={14} className="absolute left-2 top-1/2 -translate-y-1/2 text-faint" />
-          <TextInput className="!h-8 pl-7" placeholder="Банк, номер або IBAN…" value={q} onChange={(e) => setQ(e.target.value)} />
+          <TextInput className="!h-8 pl-7" placeholder="Банк, назва або останні 4…" value={q} onChange={(e) => setQ(e.target.value)} />
         </div>
         {groups.some((g) => g.items.length > 1) && (
           <div className="ml-auto flex items-center gap-1">
@@ -187,7 +190,7 @@ export function Cards() {
                               <BankDot color={bankColor(c.bank)} />
                               <span className="font-semibold">{c.bank}</span>
                               {c.nickname && <span className="text-muted">{c.nickname}</span>}
-                              <span className="whitespace-nowrap rounded border border-line bg-subtle px-1 text-[11px] text-muted num" title={c.number ? formatAccount(c.number) : undefined}>{c.number && accountKind(c.number) === 'iban' ? 'IBAN ' : ''}••{c.last4}</span>
+                              <span className="whitespace-nowrap rounded border border-line bg-subtle px-1 text-[11px] text-muted num">••{c.last4}</span>
                               {c.isFop && <Badge tone="info">Рахунок ФОП</Badge>}
                             </div>
                             {c.notes && <div className="mt-0.5 max-w-[260px] truncate text-[11px] text-faint" title={c.notes}>{c.notes}</div>}
@@ -204,18 +207,18 @@ export function Cards() {
                             <td colSpan={4} className="text-[11px] text-faint">↑ ліміти спільні з іншими рахунками банку</td>
                           ) : (
                             <>
-                              <LimitCell used={lim.day.turnover} limit={c.dailyLimit} warn={c.warnPct} money dim={dim} />
-                              <LimitCell used={lim.month.turnover} limit={c.monthlyLimit} warn={c.warnPct} money dim={dim} />
-                              <LimitCell used={lim.day.ops} limit={c.dailyOps} warn={c.warnPct} dim={dim} />
-                              <LimitCell used={lim.month.ops} limit={c.monthlyOps} warn={c.warnPct} dim={dim} />
+                              <LimitCell used={lim.day.turnover} limit={c.dailyLimit} tone={c.tones.dayTurnover} money dim={dim} />
+                              <LimitCell used={lim.month.turnover} limit={c.monthlyLimit} tone={c.tones.monthTurnover} money dim={dim} />
+                              <LimitCell used={lim.day.ops} limit={c.dailyOps} tone={c.tones.dayOps} dim={dim} />
+                              <LimitCell used={lim.month.ops} limit={c.monthlyOps} tone={c.tones.monthOps} dim={dim} />
                             </>
                           )}
                           <td className="relative whitespace-nowrap text-right">
                             <IconBtn title="Редагувати" onClick={() => setForm({ open: true, id: c.id })}><Pencil size={13} /></IconBtn>
                             {c.status === 'active' ? (
-                              <IconBtn title="Пауза" onClick={() => updateCard(c.id, { status: 'paused' })}><Pause size={13} /></IconBtn>
+                              <IconBtn title="Пауза" onClick={() => updateCard(c, { status: 'paused' })}><Pause size={13} /></IconBtn>
                             ) : (
-                              <IconBtn title="Активувати" onClick={() => updateCard(c.id, { status: 'active' })}><Play size={13} /></IconBtn>
+                              <IconBtn title="Активувати" onClick={() => updateCard(c, { status: 'active' })}><Play size={13} /></IconBtn>
                             )}
                             <IconBtn title="Видалити" className="hover:!text-neg" onClick={() => setDeleteFor(c)}><Trash2 size={13} /></IconBtn>
                             <IconBtn title="Ще" onClick={(e) => { e.stopPropagation(); setMenu(menu === c.id ? null : c.id); }}><MoreHorizontal size={14} /></IconBtn>
@@ -224,9 +227,9 @@ export function Cards() {
                                 {!c.isFop && <MenuItem onClick={() => setExpenseFor(c)}>Додати прогрів (витрату)</MenuItem>}
                                 <MenuItem onClick={() => setFrozenFor(c)}>Вказати заморожену суму</MenuItem>
                                 {c.status === 'archived' ? (
-                                  <MenuItem onClick={() => updateCard(c.id, { status: 'active' })}>Повернути з архіву</MenuItem>
+                                  <MenuItem onClick={() => updateCard(c, { status: 'active' })}>Повернути з архіву</MenuItem>
                                 ) : (
-                                  <MenuItem onClick={() => { updateCard(c.id, { status: 'archived' }); toast(`${cardLabel(c)} в архіві`); }}>
+                                  <MenuItem onClick={() => { updateCard(c, { status: 'archived' }); toast(`${cardLabel(c)} в архіві`); }}>
                                     <Archive size={12} /> В архів
                                   </MenuItem>
                                 )}
@@ -269,10 +272,10 @@ export function Cards() {
                           <div className="font-semibold num">{uah(g.items.reduce((s, x) => s + x.balance, 0))}</div>
                           <div className="text-[11px] text-muted">разом</div>
                         </td>
-                        <LimitCell used={lim.day.turnover} limit={c.dailyLimit} warn={c.warnPct} money dim={allDim} />
-                        <LimitCell used={lim.month.turnover} limit={c.monthlyLimit} warn={c.warnPct} money dim={allDim} />
-                        <LimitCell used={lim.day.ops} limit={c.dailyOps} warn={c.warnPct} dim={allDim} />
-                        <LimitCell used={lim.month.ops} limit={c.monthlyOps} warn={c.warnPct} dim={allDim} />
+                        <LimitCell used={lim.day.turnover} limit={c.dailyLimit} tone={c.tones.dayTurnover} money dim={allDim} />
+                        <LimitCell used={lim.month.turnover} limit={c.monthlyLimit} tone={c.tones.monthTurnover} money dim={allDim} />
+                        <LimitCell used={lim.day.ops} limit={c.dailyOps} tone={c.tones.dayOps} dim={allDim} />
+                        <LimitCell used={lim.month.ops} limit={c.monthlyOps} tone={c.tones.monthOps} dim={allDim} />
                         <td className="text-right">
                           <IconBtn title="Змінити ліміти банку" onClick={() => setForm({ open: true, id: c.id })}><Pencil size={13} /></IconBtn>
                         </td>
@@ -310,8 +313,7 @@ function MenuItem({ children, onClick }: { children: React.ReactNode; onClick: (
   );
 }
 
-function LimitCell({ used, limit, warn, money, dim }: { used: number; limit: number; warn: number; money?: boolean; dim?: boolean }) {
-  const tone = limitTone(used, limit, warn);
+function LimitCell({ used, limit, tone, money, dim }: { used: number; limit: number; tone: Tone; money?: boolean; dim?: boolean }) {
   if (!limit) return <td className="text-[12px] text-faint">без ліміту</td>;
   const left = limit - used;
   return (
@@ -336,15 +338,17 @@ function LimitCell({ used, limit, warn, money, dim }: { used: number; limit: num
 // ---------- Форма картки ----------
 
 function CardForm({ id, onClose }: { id?: string; onClose: () => void }) {
-  const { cards, deals, expenses, addCard, updateCard } = useData();
+  const cards = useCards().data ?? [];
+  const settingsReady = !!useSettings().data;
+  const { create, patch, patchGroup, setBalance } = useCardMutations();
   const toast = useUi((s) => s.toast);
   const card = id ? cards.find((c) => c.id === id) : undefined;
-  const curBalance = card ? cardBalance(card, deals, expenses) : 0;
+  const curBalance = card?.balance ?? 0;
   const [bank, setBank] = useState(card?.bank ?? 'Монобанк');
   const [nickname, setNickname] = useState(card?.nickname ?? '');
-  const [number, setNumber] = useState(card?.number ? formatAccount(card.number) : '');
+  const [last4, setLast4] = useState(card?.last4 ?? '');
   const [isFop, setIsFop] = useState(card?.isFop ?? false);
-  const [balance, setBalance] = useState(card ? inputNum(curBalance) : '');
+  const [balance, setBalanceStr] = useState(card ? inputNum(curBalance) : '');
   const [status, setStatus] = useState<CardStatus>(card?.status === 'archived' ? 'active' : card?.status ?? 'active');
   const [blockReason, setBlockReason] = useState(card?.blockReason ?? '');
   const [dailyLimit, setDailyLimit] = useState(card ? inputNum(card.dailyLimit) : '30000');
@@ -357,15 +361,17 @@ function CardForm({ id, onClose }: { id?: string; onClose: () => void }) {
   const [warnPct, setWarnPct] = useState(card?.warnPct ?? 70);
   const [notes, setNotes] = useState(card?.notes ?? '');
   const [tried, setTried] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [serverError, setServerError] = useState<string | null>(null);
 
-  // Інші рахунки цього банку: ліміти в них спільні
-  // Сусіди по ліміту — лише звичайні картки того ж банку; ФОП має власні ліміти
-  const siblings = isFop ? [] : cards.filter((c) => c.id !== id && !c.isFop && c.bank === bank.trim() && c.status !== 'archived');
-  const lead = isFop ? undefined : bankLimitCard(cards.filter((c) => c.id !== id), bank.trim());
+  // Ліміти живуть у групі банку (сервер): нова картка того ж банку приєднується до неї.
+  const bankName = bank.trim();
+  const canonical = canonicalBank(bankName);
+  const siblings = isFop ? [] : cards.filter((c) => c.id !== id && !c.isFop && c.bank === canonical && c.status !== 'archived');
+  const lead = isFop ? undefined : cards.find((c) => c.id !== id && !c.isFop && c.bank === canonical);
   useEffect(() => {
     if (card) return;
     if (!lead) {
-      // Банку ще немає серед карток (або це ФОП): стандартні ліміти
       setDailyLimit('30000');
       setMonthlyLimit('80000');
       setDailyOps('10');
@@ -381,55 +387,76 @@ function CardForm({ id, onClose }: { id?: string; onClose: () => void }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lead?.id]);
 
-  const bankName = bank.trim();
-  const numberN = normalizeAccount(number);
-  const kind = accountKind(numberN);
-  // У старих картках номера могло не бути: тоді поле можна лишити порожнім.
-  const numberOptional = !!card && !card.number && !numberN;
-  const numberValid = numberOptional || kind !== null;
-  const last4 = numberN ? last4Of(numberN) : card?.last4 ?? '';
-  const dup = !!numberN && cards.some((c) => c.id !== id && c.number === numberN);
+  // Повний номер / IBAN більше не зберігається: лише останні 4 символи.
+  const last4N = last4.replace(/[^\dA-Za-z]/g, '').toUpperCase();
   const errors: string[] = [];
   if (!bankName) errors.push('Вкажіть банк');
-  if (!numberN && !numberOptional) errors.push('Вкажіть номер картки або IBAN');
-  else if (!numberValid) errors.push('Номер картки: 13–19 цифр. IBAN: UA + 27 цифр');
-  if (dup) errors.push('Така картка / рахунок вже є');
+  if (last4N.length !== 4) errors.push('Вкажіть останні 4 символи номера картки / IBAN');
   if (parseNum(dailyLimit) < 0 || parseNum(monthlyLimit) < 0) errors.push('Ліміти не можуть бути від’ємними');
+  if (serverError) errors.unshift(serverError);
 
-  const save = useCallback(() => {
+  const save = useCallback(async () => {
     setTried(true);
-    if (errors.length) return;
-    const newBal = parseNum(balance);
-    const data = {
-      bank: bankName,
-      nickname: nickname.trim(),
-      ...(numberN ? { number: numberN } : {}),
-      last4,
-      isFop,
-      status,
-      blockReason: status === 'blocked' ? blockReason.trim() : '',
-      dailyLimit: parseNum(dailyLimit),
-      monthlyLimit: parseNum(monthlyLimit),
+    setServerError(null);
+    if (errors.filter((e) => e !== serverError).length || saving || !settingsReady) return;
+    setSaving(true);
+    const limits = {
+      dailyLimit: money(parseNum(dailyLimit)),
+      monthlyLimit: money(parseNum(monthlyLimit)),
       dailyOps: Math.round(parseNum(dailyOps)),
       monthlyOps: Math.round(parseNum(monthlyOps)),
-      maxSingle: parseNum(maxSingle) || null,
-      defaultFeePct: parseNum(feePct),
-      defaultFeeFixed: parseNum(feeFixed),
       warnPct,
-      notes: notes.trim(),
     };
-    if (card) {
-      const balPatch = Math.abs(newBal - curBalance) > 0.004 ? { balanceBase: newBal, balanceSetAt: new Date().toISOString() } : {};
-      updateCard(card.id, { ...data, ...balPatch });
-      toast('Картку збережено');
-    } else {
-      addCard({ ...data, balanceBase: newBal, balanceSetAt: new Date().toISOString(), frozen: 0, frozenReason: '' });
-      toast('Картку додано');
+    const fields = {
+      nickname: nickname.trim() || null,
+      status,
+      blockReason: status === 'blocked' ? blockReason.trim() || null : null,
+      maxSingle: parseNum(maxSingle) ? money(parseNum(maxSingle)) : null,
+      defaultFeePct: dec(parseNum(feePct)),
+      defaultFeeFixed: money(parseNum(feeFixed)),
+      notes: notes.trim() || null,
+    };
+    try {
+      if (card) {
+        let updated = await patch.mutateAsync({ card, body: fields });
+        const limitsChanged =
+          parseNum(dailyLimit) !== card.dailyLimit ||
+          parseNum(monthlyLimit) !== card.monthlyLimit ||
+          Math.round(parseNum(dailyOps)) !== card.dailyOps ||
+          Math.round(parseNum(monthlyOps)) !== card.monthlyOps ||
+          warnPct !== card.warnPct;
+        if (limitsChanged) await patchGroup.mutateAsync({ card: updated, body: limits });
+        if (Math.abs(parseNum(balance) - curBalance) > 0.004) {
+          updated = await setBalance.mutateAsync({ card: updated, amount: money(parseNum(balance)) });
+        }
+        toast('Картку збережено');
+      } else {
+        await create.mutateAsync({
+          bank: bankName,
+          last4: last4N,
+          isFop,
+          initialBalance: money(parseNum(balance)),
+          frozenAmount: '0',
+          ...limits,
+          ...fields,
+        });
+        toast('Картку додано');
+      }
+      onClose();
+    } catch (err) {
+      setServerError(
+        err instanceof ApiError && err.status === 412
+          ? 'Картку змінено в іншому вікні — відкрийте її знову'
+          : err instanceof ApiError
+            ? 'Не вдалося зберегти: перевірте поля'
+            : 'Немає зʼєднання з сервером',
+      );
+    } finally {
+      setSaving(false);
     }
-    onClose();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [errors.length, balance, bankName, nickname, numberN, last4, isFop, status, blockReason, dailyLimit, monthlyLimit, dailyOps, monthlyOps, maxSingle, feePct, feeFixed, warnPct, notes, card, curBalance]);
-  useHotkeySave(true, save);
+  }, [errors.length, balance, bankName, nickname, last4N, isFop, status, blockReason, dailyLimit, monthlyLimit, dailyOps, monthlyOps, maxSingle, feePct, feeFixed, warnPct, notes, card, curBalance, saving, settingsReady]);
+  useHotkeySave(true, () => void save());
 
   return (
     <SlideOver
@@ -447,7 +474,7 @@ function CardForm({ id, onClose }: { id?: string; onClose: () => void }) {
           {tried && errors.length > 0 && <div className="rounded border border-neg-line bg-neg-soft px-2 py-1.5 text-[12px] text-neg">{errors[0]}</div>}
           <div className="flex gap-2">
             <Btn onClick={onClose} className="flex-1">Скасувати</Btn>
-            <Btn variant="primary" className="flex-1" onClick={save}>Зберегти картку</Btn>
+            <Btn variant="primary" className="flex-1" disabled={saving} onClick={() => void save()}>Зберегти картку</Btn>
           </div>
         </div>
       }
@@ -458,40 +485,30 @@ function CardForm({ id, onClose }: { id?: string; onClose: () => void }) {
           <div className="grid grid-cols-2 gap-2">
             <div className="flex flex-col gap-1">
               <span className="text-[12px] font-medium text-muted">Банк</span>
-              <BankPicker value={bank} onChange={setBank} invalid={tried && !bankName} />
+              {card ? <TextInput value={bank} disabled /> : <BankPicker value={bank} onChange={setBank} invalid={tried && !bankName} />}
             </div>
             <Field label="Назва (необов'язково)">
               <TextInput value={nickname} onChange={(e) => setNickname(e.target.value)} placeholder="Black, Gold…" />
             </Field>
           </div>
-          <Field
-            label="Номер карти / IBAN"
-            right={
-              numberN ? (
-                <span className={cx('text-[11px]', kind ? 'text-pos' : 'text-warn')}>
-                  {kind === 'card' ? 'Картка' : kind === 'iban' ? 'IBAN' : 'Невірний формат'}
-                </span>
-              ) : undefined
-            }
-            hint={numberOptional ? `Зараз збережено лише ••${card!.last4}. Можна дописати повний номер.` : undefined}
-          >
+          <Field label="Останні 4 символи картки / IBAN" hint="Повний номер не зберігається — лише останні 4 символи.">
             <TextInput
-              value={number}
+              value={last4N}
               autoComplete="off"
               spellCheck={false}
-              maxLength={40}
-              onChange={(e) => setNumber(e.target.value.replace(/[^\dA-Za-z\s-]/g, ''))}
-              onBlur={() => numberN && setNumber(formatAccount(numberN))}
-              className="num tracking-wide"
-              invalid={tried && !numberValid}
+              disabled={!!card}
+              placeholder="4412"
+              onChange={(e) => setLast4(e.target.value.replace(/[^\dA-Za-z]/g, '').toUpperCase().slice(-4))}
+              className="num tracking-[0.3em]"
+              invalid={tried && last4N.length !== 4}
             />
           </Field>
           <div className="grid grid-cols-2 items-end gap-2">
             <Field label="Поточний баланс (₴)" hint={card ? 'Змініть, щоб звірити з банком. Угоди, внесені після цього, змінюватимуть баланс автоматично.' : 'Далі баланс змінюватиметься з кожною угодою'}>
-              <NumInput value={balance} onChange={setBalance} suffix="₴" placeholder="0" />
+              <NumInput value={balance} onChange={setBalanceStr} suffix="₴" placeholder="0" />
             </Field>
             <label className="flex h-[34px] cursor-pointer items-center gap-2 self-start mt-[22px] text-[13px]">
-              <input type="checkbox" checked={isFop} onChange={(e) => setIsFop(e.target.checked)} /> Рахунок ФОП
+              <input type="checkbox" checked={isFop} disabled={!!card} onChange={(e) => setIsFop(e.target.checked)} /> Рахунок ФОП
             </label>
           </div>
           <Field label="Статус">
@@ -579,7 +596,7 @@ const CATEGORIES: { value: ExpenseCategory; label: string }[] = [
 ];
 
 function ExpenseModal({ card, onClose }: { card: Card; onClose: () => void }) {
-  const addExpense = useData((s) => s.addExpense);
+  const { create: addExpense } = useExpenseMutations();
   const toast = useUi((s) => s.toast);
   const [date, setDate] = useState(todayKey());
   const [category, setCategory] = useState<ExpenseCategory>('retail');
@@ -587,9 +604,10 @@ function ExpenseModal({ card, onClose }: { card: Card; onClose: () => void }) {
   const [note, setNote] = useState('');
   const save = () => {
     if (parseNum(amount) <= 0) return;
-    addExpense({ date, cardId: card.id, category, amount: parseNum(amount), note: note.trim() });
-    toast('Витрату додано');
-    onClose();
+    addExpense.mutate(
+      { date, cardId: card.id, category, amount: money(parseNum(amount)), note: note.trim() || null },
+      { onSuccess: () => { toast('Витрату додано'); onClose(); }, onError: () => toast('Не вдалося додати витрату') },
+    );
   };
   return (
     <Modal
@@ -616,7 +634,7 @@ function ExpenseModal({ card, onClose }: { card: Card; onClose: () => void }) {
 }
 
 function FrozenModal({ card, onClose }: { card: Card; onClose: () => void }) {
-  const updateCard = useData((s) => s.updateCard);
+  const { patch } = useCardMutations();
   const [amount, setAmount] = useState(card.frozen ? inputNum(card.frozen) : '');
   const [reason, setReason] = useState(card.frozenReason || 'Відкритий ордер');
   return (
@@ -627,7 +645,7 @@ function FrozenModal({ card, onClose }: { card: Card; onClose: () => void }) {
       footer={
         <>
           <Btn onClick={onClose}>Скасувати</Btn>
-          <Btn variant="primary" onClick={() => { updateCard(card.id, { frozen: parseNum(amount), frozenReason: reason }); onClose(); }}>Зберегти</Btn>
+          <Btn variant="primary" onClick={() => patch.mutate({ card, body: { frozenAmount: money(parseNum(amount)), frozenReason: reason } }, { onSuccess: onClose })}>Зберегти</Btn>
         </>
       }
     >
@@ -644,8 +662,18 @@ function FrozenModal({ card, onClose }: { card: Card; onClose: () => void }) {
 }
 
 function DeleteModal({ card, onClose }: { card: Card; onClose: () => void }) {
-  const { deals, deleteCard, updateCard } = useData();
-  const used = deals.filter((d) => d.allocations.some((a) => a.cardId === card.id)).length;
+  const { remove, patch } = useCardMutations();
+  const toast = useUi((s) => s.toast);
+  const [hasDeals, setHasDeals] = useState(false);
+  const archive = () => patch.mutate({ card, body: { status: 'archived' } }, { onSuccess: () => { toast(`${cardLabel(card)} в архіві`); onClose(); } });
+  const del = () =>
+    remove.mutate(card, {
+      onSuccess: () => { toast('Картку видалено'); onClose(); },
+      onError: (err) => {
+        if (err instanceof ApiError && err.code === 'card_has_deals') setHasDeals(true);
+        else toast('Не вдалося видалити картку');
+      },
+    });
   return (
     <Modal
       open
@@ -654,43 +682,19 @@ function DeleteModal({ card, onClose }: { card: Card; onClose: () => void }) {
       footer={
         <>
           <Btn onClick={onClose}>Скасувати</Btn>
-          {used > 0 && <Btn variant="primary" onClick={() => { updateCard(card.id, { status: 'archived' }); onClose(); }}>В архів (краще)</Btn>}
-          <Btn variant="danger" onClick={() => { deleteCard(card.id); onClose(); }}>{used ? 'Все одно видалити' : 'Видалити'}</Btn>
+          {hasDeals ? (
+            <Btn variant="primary" onClick={archive}>В архів</Btn>
+          ) : (
+            <Btn variant="danger" onClick={del}>Видалити</Btn>
+          )}
         </>
       }
     >
       <div className="text-[13px]">
-        {used
-          ? `Картка використовується в ${used} ордерах. Ордери не зникнуть, але в них буде «Видалена картка». План по ній буде видалено.`
-          : 'Картка ще не використовувалась в угодах.'}
+        {hasDeals
+          ? 'Картка вже використовується в угодах, тому її не можна видалити — історія угод має залишитися. Перенесіть її в архів: вона зникне зі списків, а ліміти й баланси збережуться.'
+          : 'Якщо картка ще не використовувалась в угодах, її буде видалено разом із планом по ній. Інакше запропонуємо архів.'}
       </div>
     </Modal>
   );
 }
-
-function ExpensesList() {
-  const { expenses, cards, deleteExpense } = useData();
-  if (!expenses.length) return null;
-  const list = expenses.slice().sort((a, b) => b.date.localeCompare(a.date)).slice(0, 10);
-  return (
-    <div className="rounded-lg border border-line bg-surface">
-      <div className="border-b border-line px-3 py-2 label">Останні витрати на прогрів</div>
-      <div className="divide-y divide-line">
-        {list.map((e) => {
-          const c = cards.find((x) => x.id === e.cardId);
-          return (
-            <div key={e.id} className="group flex items-center gap-3 px-3 py-1.5 text-[12px]">
-              <span className="w-20 text-muted num">{e.date.split('-').reverse().join('.')}</span>
-              <span className="w-48 truncate">{c ? cardLabel(c) : 'Видалена картка'}</span>
-              <span className="w-24 text-muted">{CATEGORIES.find((x) => x.value === e.category)?.label}</span>
-              <span className="flex-1 truncate text-muted">{e.note}</span>
-              <span className="font-medium num">−{uah(e.amount, 2)}</span>
-              <IconBtn title="Видалити" className="opacity-0 group-hover:opacity-100 hover:!text-neg" onClick={() => deleteExpense(e.id)}><Trash2 size={12} /></IconBtn>
-            </div>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
-

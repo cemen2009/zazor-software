@@ -1,8 +1,12 @@
 import { useStored } from '../lib/useStored';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Download, MessageSquare } from 'lucide-react';
-import { expenseBank, useData } from '../lib/store';
-import type { Card, ExpenseCategory } from '../lib/types';
+import { useCards, useSettings } from '../api/hooks';
+import { useWarmup } from '../api/grid';
+import type { CardVM, ExpenseVM } from '../api/convert';
+
+type Card = CardVM;
+type ExpenseCategory = ExpenseVM['category'];
 import { bankColor, canonicalBank, cardLabel } from '../lib/banks';
 import { MONTHS, WEEKDAYS, dateShort, dayKey, keyToDate, num, parseNum, todayKey, uah, inputNum } from '../lib/format';
 import { BankDot, Btn, Field, Kpi, NumInput, Select, TextInput, cx } from '../components/ui';
@@ -28,7 +32,9 @@ interface BankCol {
  * рахунки ФОП не прогріваються й не показуються. Праворуч «Призначення» дня, внизу кількість і сума.
  */
 export function Warmup({ go }: { go: (p: Page) => void }) {
-  const { cards, expenses, warmNotes, settings, setWarmBank, setWarmNote } = useData();
+  const cards = useCards().data ?? [];
+  const settings = useSettings().data ?? { usdtRate: 0 };
+  const { expenses, warmNotes, setWarmBank, setWarmNote } = useWarmup(cards);
   const [month, setMonth] = useState(() => {
     const n = new Date();
     return new Date(n.getFullYear(), n.getMonth(), 1);
@@ -42,7 +48,7 @@ export function Warmup({ go }: { go: (p: Page) => void }) {
   const monthPrefix = dayKey(month).slice(0, 7);
 
   // Банк кожної витрати
-  const withBank = useMemo(() => expenses.map((e) => ({ e, bank: expenseBank(e, cards) })), [expenses, cards]);
+  const withBank = useMemo(() => expenses.map((e) => ({ e, bank: e.bank })), [expenses]);
 
   // Колонки: банки зі звичайними (не ФОП) рахунками
   const allCols = useMemo(() => {

@@ -1,9 +1,14 @@
 import { useStored } from '../lib/useStored';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Download, MessageSquare, Plus, ArrowRight, Check } from 'lucide-react';
-import { planKey, useData, useUi } from '../lib/store';
-import type { Card, PlanCell } from '../lib/types';
-import { cardUsage, factByCardDay, limitGroupOf, limitKey, limitLead, limitModeOf, monthRange } from '../lib/calc';
+import { useUi } from '../lib/store';
+import { planKey, type CardVM, type PlanCellVM } from '../api/convert';
+import { useCards, useSettings } from '../api/hooks';
+import { usePlanner } from '../api/grid';
+
+type Card = CardVM;
+type PlanCell = PlanCellVM;
+const limitKey = (c: Card) => c.limitGroupId;
 import { bankColor, cardShort } from '../lib/banks';
 import { MONTHS, WEEKDAYS, dateShort, dayKey, keyToDate, num, parseNum, short, todayKey, uah, inputNum } from '../lib/format';
 import { Badge, BankDot, Bar, Btn, Field, Kpi, Modal, NumInput, Segmented, TextArea, TextInput, cx } from '../components/ui';
@@ -21,23 +26,23 @@ function cellState(date: string, today: string, plan: PlanCell | undefined, fact
 }
 
 export function Planner({ go }: { go: (p: Page) => void }) {
-  const { cards, deals, plans, settings, setPlan, setPlans } = useData();
+  const cards = useCards().data ?? [];
+  const settings = useSettings().data ?? { usdtRate: 0, turnoverMode: 'out' as const };
   const toast = useUi((s) => s.toast);
   const [month, setMonth] = useState(() => {
     const n = new Date();
     return new Date(n.getFullYear(), n.getMonth(), 1);
   });
+  const planner = usePlanner(dayKey(month));
+  const { plans, setPlan, setPlans } = planner;
   const [showInactive, setShowInactive] = useStored('planner.inactive', false);
   const [pop, setPop] = useState<{ date: string; cardId: string; x: number; y: number } | null>(null);
   const [fill, setFill] = useState(false);
 
   const today = todayKey();
-  // Факт: для карток — за налаштуванням (списання), для рахунків ФОП — надходження
-  const facts = useMemo(
-    () => factByCardDay(deals, settings.turnoverMode, new Set(cards.filter((c) => c.isFop).map((c) => c.id))),
-    [deals, settings.turnoverMode, cards],
-  );
-  const fact = (date: string, cardId: string) => facts.get(`${date}|${cardId}`) ?? 0;
+  // Факт рахує сервер: для карток — за налаштуванням (списання), для рахунків ФОП — надходження
+  const fact = (date: string, cardId: string) => planner.fact[planKey(date, cardId)] ?? 0;
+  const groupMembers = (c: Card) => cards.filter((x) => x.limitGroupId === c.limitGroupId);
 
   const bankOrder = new Map<string, number>();
   cards.forEach((c) => !bankOrder.has(c.bank) && bankOrder.set(c.bank, bankOrder.size));
@@ -49,7 +54,6 @@ export function Planner({ go }: { go: (p: Page) => void }) {
   const nDays = new Date(month.getFullYear(), month.getMonth() + 1, 0).getDate();
   const dates = Array.from({ length: nDays }, (_, i) => dayKey(new Date(month.getFullYear(), month.getMonth(), i + 1)));
 
-  const [mFrom, mTo] = monthRange(month);
   const colStats = cols.map((c) => {
     let planned = 0, factSum = 0, planLeft = 0;
     for (const d of dates) {
@@ -67,8 +71,9 @@ export function Planner({ go }: { go: (p: Page) => void }) {
   for (const c of cols) {
     const last = bankGroups[bankGroups.length - 1];
     if (last && last.bank === limitKey(c)) { last.span++; continue; }
-    const lead = limitLead(cards, c);
-    const usage = cardUsage(deals, limitGroupOf(cards, c).map((x) => x.id), mFrom, mTo, limitModeOf(c, settings.turnoverMode));
+    const lead = groupMembers(c).find((x) => x.status !== 'archived') ?? c;
+    // Використання групи за показаний місяць — з сервера (GET /plans → groupUsage)
+    const usage = planner.groupUsage[c.limitGroupId] ?? { turnover: 0, ops: 0 };
     // Залишок = доступний місячний ліміт банку − те, що вже списано з усіх його рахунків
     bankGroups.push({ bank: limitKey(c), span: 1, lead, bankFact: usage.turnover, ops: usage.ops, remaining: lead.monthlyLimit - usage.turnover });
   }
@@ -240,7 +245,7 @@ export function Planner({ go }: { go: (p: Page) => void }) {
                         </div>
                         <div className="text-[10px] font-normal text-faint num">день {short(c.dailyLimit)} · міс {short(c.monthlyLimit)}</div>
                         <div className={cx('text-[10px] font-medium num', c.monthlyOps && ops > c.monthlyOps ? 'text-neg' : c.monthlyOps && ops >= c.monthlyOps * (c.warnPct / 100) ? 'text-warn' : 'text-muted')}>
-                          операції {ops}/{c.monthlyOps || '∞'}{c.isFop ? ' · ФОП, на вхід' : limitGroupOf(cards, c).length > 1 ? ' · банк' : ''}
+                          операції {ops}/{c.monthlyOps || '∞'}{c.isFop ? ' · ФОП, на вхід' : groupMembers(c).length > 1 ? ' · банк' : ''}
                         </div>
                       </th>
                     ); })}
@@ -540,7 +545,7 @@ function CellPopover({
 }
 
 function FillModal({ cards, month, onClose }: { cards: Card[]; month: Date; onClose: () => void }) {
-  const { plans, setPlans } = useData();
+  const { plans, setPlans } = usePlanner(dayKey(month));
   const toast = useUi((s) => s.toast);
   const nDays = new Date(month.getFullYear(), month.getMonth() + 1, 0).getDate();
   const [sel, setSel] = useState<string[]>(cards.map((c) => c.id));

@@ -22,4 +22,5 @@ db-up:
 	docker compose up -d db
 
 openapi:
-	curl --fail --silent --show-error http://localhost:8000/api/v1/openapi.json --output backend/openapi.json
+	cd backend && uv run python scripts/export_openapi.py
+	cd frontend && npm run api:types

@@ -98,9 +98,13 @@ async def test_cards_share_bank_limits_but_fop_gets_its_own_group(
     assert second_body["limitGroup"]["dailyLimit"] == "1000.00"
     assert fop_body["limitGroup"]["kind"] == "fop"
     assert fop_body["limitGroup"]["id"] != first_body["limitGroup"]["id"]
-    assert fop_body["balance"] is None
-    assert fop_body["usage"] is None
-    assert fop_body["tone"] is None
+    assert fop_body["balance"] == "500.00"
+    assert fop_body["usage"] == {
+        "day": {"turnover": "0.00", "ops": 0},
+        "month": {"turnover": "0.00", "ops": 0},
+        "tones": {"dayTurnover": "pos", "monthTurnover": "pos", "dayOps": "pos", "monthOps": "pos"},
+    }
+    assert fop_body["tone"] == "pos"
     assert "number" not in fop_body
     assert first.headers["ETag"] == '"1"'
 

@@ -1,7 +1,7 @@
 from decimal import Decimal, InvalidOperation
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_serializer
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, PlainSerializer
 
 
 def to_camel(value: str) -> str:
@@ -20,7 +20,16 @@ def parse_decimal_string(value: object) -> Decimal:
         raise ValueError("Value must be a valid decimal string") from exc
 
 
-DecimalString = Annotated[Decimal, BeforeValidator(parse_decimal_string)]
+def format_decimal(value: Decimal) -> str:
+    """Plain (never scientific) notation, e.g. ``0E-10`` -> ``0.0000000000``."""
+    return format(value, "f")
+
+
+_AS_STRING = PlainSerializer(format_decimal, return_type=str, when_used="json")
+
+# Request money/rates: JSON strings only. Responses: always serialized as plain strings.
+DecimalString = Annotated[Decimal, BeforeValidator(parse_decimal_string), _AS_STRING]
+DecimalOut = Annotated[Decimal, _AS_STRING]
 
 
 class CamelModel(BaseModel):
@@ -30,12 +39,6 @@ class CamelModel(BaseModel):
         from_attributes=True,
         extra="forbid",
     )
-
-    @field_serializer("*", when_used="json")
-    def serialize_decimal_strings(self, value: Any) -> Any:
-        if isinstance(value, Decimal):
-            return format(value, "f")
-        return value
 
 
 class SettingsUpdate(CamelModel):

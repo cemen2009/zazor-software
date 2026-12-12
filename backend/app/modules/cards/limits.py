@@ -49,16 +49,12 @@ async def aggregate_group_usage(
             Card.limit_group_id,
             func.count(DealAllocation.id).filter(day_window).label("day_ops"),
             func.count(DealAllocation.id).filter(month_window).label("month_ops"),
-            func.coalesce(func.sum(DealAllocation.amount).filter(day_sell), 0).label(
-                "day_sell"
-            ),
+            func.coalesce(func.sum(DealAllocation.amount).filter(day_sell), 0).label("day_sell"),
             func.coalesce(func.sum(DealAllocation.amount).filter(day_buy), 0).label("day_buy"),
             func.coalesce(func.sum(DealAllocation.amount).filter(month_sell), 0).label(
                 "month_sell"
             ),
-            func.coalesce(func.sum(DealAllocation.amount).filter(month_buy), 0).label(
-                "month_buy"
-            ),
+            func.coalesce(func.sum(DealAllocation.amount).filter(month_buy), 0).label("month_buy"),
         )
         .select_from(DealAllocation)
         .join(Deal, Deal.id == DealAllocation.deal_id)
@@ -129,6 +125,16 @@ def _turnover(
     return inbound + outbound
 
 
+def metric_tones(usage: GroupUsage, group: LimitGroup) -> tuple[Tone, Tone, Tone, Tone]:
+    """Tone of (day turnover, month turnover, day ops, month ops)."""
+    return (
+        limit_tone(usage.day.turnover, group.daily_limit, group.warn_pct),
+        limit_tone(usage.month.turnover, group.monthly_limit, group.warn_pct),
+        limit_tone(Decimal(usage.day.ops), Decimal(group.daily_ops), group.warn_pct),
+        limit_tone(Decimal(usage.month.ops), Decimal(group.monthly_ops), group.warn_pct),
+    )
+
+
 def card_usage_tone(usage: GroupUsage, group: LimitGroup) -> Tone:
     metrics = (
         (usage.day.turnover, group.daily_limit),
@@ -140,7 +146,23 @@ def card_usage_tone(usage: GroupUsage, group: LimitGroup) -> Tone:
     return overall_tone(tones)
 
 
-async def deal_limit_warnings(
+@dataclass(frozen=True)
+class LimitWarning:
+    code: str
+    limit_group_id: UUID
+    used: Decimal
+    limit: Decimal
+    pct: Decimal
+    tone: Tone
+
+
+@dataclass(frozen=True)
+class DealLimitProjection:
+    warnings: list[LimitWarning]
+    usage_after: dict[UUID, GroupUsage]
+
+
+async def project_deal_limits(
     session: AsyncSession,
     owner_id: UUID,
     groups: Sequence[LimitGroup],
@@ -150,8 +172,11 @@ async def deal_limit_warnings(
     timezone_name: str,
     mode: TurnoverMode,
     exclude_deal_id: UUID | None = None,
-) -> list[dict[str, str]]:
-    group_ids = {group.id for group in groups}
+) -> DealLimitProjection:
+    """Usage of every touched group after adding ``proposed`` allocations, plus warnings.
+
+    ``proposed`` items are ``(limit_group_id, direction, allocation_amount)``.
+    """
     usage_by_group = await aggregate_group_usage(
         session,
         owner_id,
@@ -161,65 +186,36 @@ async def deal_limit_warnings(
         mode=mode,
         exclude_deal_id=exclude_deal_id,
     )
-    group_by_id = {group.id: group for group in groups}
-    proposed_by_group: dict[UUID, list[tuple[Direction, Decimal]]] = {
-        group_id: [] for group_id in group_ids
-    }
-    for group_id, direction, amount in proposed:
-        if group_id in proposed_by_group:
-            proposed_by_group[group_id].append((direction, amount))
-
-    warnings: list[dict[str, str]] = []
-    for group_id, group in group_by_id.items():
-        group_usage = usage_by_group[group_id]
-        additions = proposed_by_group[group_id]
+    warnings: list[LimitWarning] = []
+    usage_after: dict[UUID, GroupUsage] = {}
+    for group in groups:
+        current = usage_by_group[group.id]
+        additions = [(d, a) for group_id, d, a in proposed if group_id == group.id]
         effective_mode: TurnoverMode = "in" if group.kind == "fop" else mode
-        added_turnover = sum(
-            (
-                amount
-                for direction, amount in additions
-                if direction_counts(direction, effective_mode)
-            ),
-            ZERO,
-        )
-        added_ops = len(additions)
+        with money_context():
+            added_turnover = sum(
+                (a for d, a in additions if direction_counts(d, effective_mode)),
+                ZERO,
+            )
+            after = GroupUsage(
+                day=Usage(current.day.turnover + added_turnover, current.day.ops + len(additions)),
+                month=Usage(
+                    current.month.turnover + added_turnover,
+                    current.month.ops + len(additions),
+                ),
+            )
+        usage_after[group.id] = after
         metrics = (
-            (
-                "LIMIT_DAILY_TURNOVER",
-                group_usage.day.turnover + added_turnover,
-                group.daily_limit,
-            ),
-            (
-                "LIMIT_MONTHLY_TURNOVER",
-                group_usage.month.turnover + added_turnover,
-                group.monthly_limit,
-            ),
-            (
-                "LIMIT_DAILY_OPS",
-                Decimal(group_usage.day.ops + added_ops),
-                Decimal(group.daily_ops),
-            ),
-            (
-                "LIMIT_MONTHLY_OPS",
-                Decimal(group_usage.month.ops + added_ops),
-                Decimal(group.monthly_ops),
-            ),
+            ("LIMIT_DAILY_TURNOVER", after.day.turnover, group.daily_limit),
+            ("LIMIT_MONTHLY_TURNOVER", after.month.turnover, group.monthly_limit),
+            ("LIMIT_DAILY_OPS", Decimal(after.day.ops), Decimal(group.daily_ops)),
+            ("LIMIT_MONTHLY_OPS", Decimal(after.month.ops), Decimal(group.monthly_ops)),
         )
         for code, used, limit in metrics:
             tone = limit_tone(used, limit, group.warn_pct)
             if tone not in {"warn", "neg"}:
                 continue
-            percentage = used / limit * Decimal("100") if limit > ZERO else ZERO
             with money_context():
-                pct = format(percentage, "f")
-            warnings.append(
-                {
-                    "code": code,
-                    "limitGroupId": str(group.id),
-                    "used": format(used, "f"),
-                    "limit": format(limit, "f"),
-                    "pct": pct,
-                    "tone": tone,
-                }
-            )
-    return warnings
+                pct = used / limit * Decimal("100")
+            warnings.append(LimitWarning(code, group.id, used, limit, pct, tone))
+    return DealLimitProjection(warnings=warnings, usage_after=usage_after)

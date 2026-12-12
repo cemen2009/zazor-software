@@ -1,6 +1,20 @@
+/** FROZEN COPY of the old demo builder: source of backend/app/seed/demo.json. */
 import type { Card, DataState, Deal, Expense, PlanCell } from './types';
-import { DEFAULT_SETTINGS, planKey } from './store';
-import { addDays, dayKey, startOfDay, startOfMonth, uid } from './format';
+import { addDays, dayKey, startOfDay, startOfMonth, uid } from '../../src/lib/format';
+import type { Settings } from './types';
+
+/** Old app defaults (pre-backend store.ts). */
+export const DEFAULT_SETTINGS: Settings = {
+  usdtRate: 41.65,
+  startCapital: 0,
+  turnoverMode: 'out',
+  makerPct: 0.08,
+  takerUsdt: 0.07,
+  platforms: ['Binance', 'Bybit', 'OKX'],
+  exchangeBalances: {},
+  theme: 'light',
+};
+export const planKey = (date: string, cardId: string) => `${date}|${cardId}`;
 
 /** Тестові дані, щоб подивитися, як усе виглядає. */
 export function buildDemo(): DataState {

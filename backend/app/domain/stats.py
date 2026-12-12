@@ -78,6 +78,30 @@ def compute_stats(
     deal_rows = tuple(deals)
     sell = _direction_stats(deal_rows, "sell")
     buy = _direction_stats(deal_rows, "buy")
+    return compute_stats_from_totals(sell, buy, warm_uah, usdt_rate)
+
+
+def add_direction_stats(left: DirectionStats, right: DirectionStats) -> DirectionStats:
+    with money_context():
+        return DirectionStats(
+            qty_usdt=left.qty_usdt + right.qty_usdt,
+            uah=left.uah + right.uah,
+            ex_fees_usdt=left.ex_fees_usdt + right.ex_fees_usdt,
+            bank_fees_uah=left.bank_fees_uah + right.bank_fees_uah,
+            count=left.count + right.count,
+        )
+
+
+EMPTY_DIRECTION = DirectionStats(ZERO, ZERO, ZERO, ZERO, 0)
+
+
+def compute_stats_from_totals(
+    sell: DirectionStats,
+    buy: DirectionStats,
+    warm_uah: Decimal,
+    usdt_rate: Decimal,
+) -> PeriodStats:
+    """Same formulas as ``compute_stats`` but from pre-aggregated (SQL) per-direction totals."""
     with money_context():
         avg_sell = sell.uah / sell.qty_usdt if sell.qty_usdt > ZERO else ZERO
         avg_buy = buy.uah / buy.qty_usdt if buy.qty_usdt > ZERO else ZERO

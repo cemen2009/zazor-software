@@ -6,10 +6,18 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -p . && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "golden": "TZ=Europe/Kyiv tsx scripts/export-golden.ts",
+    "api:tools": "npm --prefix tools/openapi ci",
+    "api:types": "node tools/openapi/node_modules/openapi-typescript/bin/cli.js ../backend/openapi.json -o src/api/schema.d.ts",
+    "api:types:live": "node tools/openapi/node_modules/openapi-typescript/bin/cli.js http://localhost:8000/api/v1/openapi.json -o src/api/schema.d.ts",
+    "test": "vitest run"
   },
   "dependencies": {
+    "@fontsource/inter": "^5.3.1",
+    "@tanstack/react-query": "^5.108.7",
     "lucide-react": "^1.87.0",
+    "openapi-fetch": "^0.17.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "zustand": "^5.1.0"
@@ -20,7 +28,9 @@
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
     "tailwindcss": "^4.3.5",
+    "tsx": "^4.23.15",
     "typescript": "^7.0.2",
-    "vite": "^8.4.1"
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2"
   }
 }

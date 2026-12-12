@@ -3,14 +3,17 @@ import binascii
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal, cast
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.deps import CurrentUser
 from app.domain.fees import DealFees, calculate_deal_fees, quantity_usdt
+from app.domain.limits import TurnoverMode
 from app.domain.money import quantize, quantize_price, quantize_uah, quantize_usdt
+from app.domain.time import Period, day_bounds, period_dates
 from app.errors import (
     BadRequestError,
     NotFoundError,
@@ -19,6 +22,9 @@ from app.errors import (
     UnprocessableEntityError,
 )
 from app.modules.audit.service import record
+from app.modules.cards.limits import DealLimitProjection, project_deal_limits
+from app.modules.cards.models import Card
+from app.modules.cards.schemas import UsageWindowResponse
 from app.modules.deals import repo
 from app.modules.deals.models import Deal, DealAllocation
 from app.modules.deals.schemas import (
@@ -27,9 +33,12 @@ from app.modules.deals.schemas import (
     DealCreate,
     DealDerived,
     DealListResponse,
+    DealListSummary,
     DealPatch,
     DealPreviewResponse,
     DealResponse,
+    GroupUsageResponse,
+    LimitWarningResponse,
 )
 from app.modules.settings.models import UserSettings
 
@@ -44,6 +53,7 @@ class PreparedDeal:
     ex_fee_usdt: Decimal
     allocations: list[DealAllocation]
     fees: DealFees
+    cards: dict[UUID, Card]
 
 
 def _require_version(if_match: str | None, version: int) -> None:
@@ -133,7 +143,63 @@ async def _prepare_deal(
             "exchange_fee_exceeds_amount",
             "Exchange fee must be less than the USDT quantity",
         )
-    return PreparedDeal(uah_amount, price, ex_fee_custom, ex_fee_usdt, allocations, fees)
+    return PreparedDeal(uah_amount, price, ex_fee_custom, ex_fee_usdt, allocations, fees, cards)
+
+
+async def _project_limits(
+    session: AsyncSession,
+    user: CurrentUser,
+    settings: UserSettings,
+    body: DealCreate,
+    prepared: PreparedDeal,
+    *,
+    exclude_deal_id: UUID | None,
+) -> DealLimitProjection:
+    if body.settlement != "cards" or not prepared.allocations:
+        return DealLimitProjection(warnings=[], usage_after={})
+    group_ids = {prepared.cards[row.card_id].limit_group_id for row in prepared.allocations}
+    groups = await repo.get_limit_groups(session, user.id, group_ids)
+    proposed = [
+        (prepared.cards[row.card_id].limit_group_id, body.direction, row.amount)
+        for row in prepared.allocations
+    ]
+    return await project_deal_limits(
+        session,
+        user.id,
+        groups,
+        proposed,
+        body.ts.astimezone(UTC),
+        timezone_name=user.timezone,
+        mode=cast(TurnoverMode, settings.turnover_mode),
+        exclude_deal_id=exclude_deal_id,
+    )
+
+
+def _projection_fields(
+    projection: DealLimitProjection,
+) -> tuple[list[LimitWarningResponse], list[GroupUsageResponse]]:
+    warnings = [
+        LimitWarningResponse(
+            code=cast(Any, warning.code),
+            limit_group_id=warning.limit_group_id,
+            used=warning.used if warning.code.endswith("OPS") else quantize_uah(warning.used),
+            limit=warning.limit if warning.code.endswith("OPS") else quantize_uah(warning.limit),
+            pct=quantize(warning.pct, Decimal("0.01")),
+            tone=cast(Any, warning.tone),
+        )
+        for warning in projection.warnings
+    ]
+    usage_after = [
+        GroupUsageResponse(
+            limit_group_id=group_id,
+            day=UsageWindowResponse(turnover=quantize_uah(usage.day.turnover), ops=usage.day.ops),
+            month=UsageWindowResponse(
+                turnover=quantize_uah(usage.month.turnover), ops=usage.month.ops
+            ),
+        )
+        for group_id, usage in projection.usage_after.items()
+    ]
+    return warnings, usage_after
 
 
 def _derive_fees(
@@ -167,7 +233,11 @@ def _deal_derived(fees: DealFees) -> DealDerived:
     )
 
 
-def _deal_response(deal: Deal, allocations: list[DealAllocation]) -> DealResponse:
+def _deal_response(
+    deal: Deal,
+    allocations: list[DealAllocation],
+    projection: DealLimitProjection | None = None,
+) -> DealResponse:
     bank_fees = (
         sum((allocation.fee for allocation in allocations), Decimal("0"))
         if deal.settlement == "cards"
@@ -180,8 +250,11 @@ def _deal_response(deal: Deal, allocations: list[DealAllocation]) -> DealRespons
         deal.ex_fee_usdt,
         bank_fees,
     )
+    derived = _deal_derived(fees)
+    if projection is not None:
+        derived.warnings, derived.usage_after = _projection_fields(projection)
     return DealResponse(
-        **_deal_derived(fees).model_dump(),
+        **dict(derived),
         id=deal.id,
         ts=deal.ts,
         platform=deal.platform,
@@ -211,7 +284,11 @@ def _deal_response(deal: Deal, allocations: list[DealAllocation]) -> DealRespons
     )
 
 
-def _preview_response(body: DealCreate, prepared: PreparedDeal) -> DealPreviewResponse:
+def _preview_response(
+    body: DealCreate,
+    prepared: PreparedDeal,
+    projection: DealLimitProjection,
+) -> DealPreviewResponse:
     input_fields = body.model_dump(exclude={"allocations"})
     preview_allocations = [
         AllocationInput(card_id=row.card_id, amount=row.amount, fee=row.fee)
@@ -225,10 +302,9 @@ def _preview_response(body: DealCreate, prepared: PreparedDeal) -> DealPreviewRe
             "allocations": preview_allocations,
         }
     )
-    return DealPreviewResponse(
-        **input_fields,
-        **_deal_derived(prepared.fees).model_dump(),
-    )
+    derived = _deal_derived(prepared.fees)
+    derived.warnings, derived.usage_after = _projection_fields(projection)
+    return DealPreviewResponse(**input_fields, **dict(derived))
 
 
 def _same_input(existing: Deal, allocations: list[DealAllocation], body: DealCreate) -> bool:
@@ -264,10 +340,17 @@ async def preview_deal(
     *,
     exclude_deal_id: UUID | None = None,
 ) -> DealPreviewResponse:
-    _ = exclude_deal_id
     settings = await _settings(session, user.id)
     prepared = await _prepare_deal(session, user, body, settings)
-    return _preview_response(body, prepared)
+    if (
+        exclude_deal_id is not None
+        and await repo.get_deal(session, user.id, exclude_deal_id) is None
+    ):
+        raise NotFoundError("deal_not_found", "Deal not found")
+    projection = await _project_limits(
+        session, user, settings, body, prepared, exclude_deal_id=exclude_deal_id
+    )
+    return _preview_response(body, prepared, projection)
 
 
 async def create_deal(
@@ -289,6 +372,9 @@ async def create_deal(
 
     settings = await _settings(session, user.id)
     prepared = await _prepare_deal(session, user, body, settings)
+    projection = await _project_limits(
+        session, user, settings, body, prepared, exclude_deal_id=None
+    )
     deal = Deal(
         owner_id=user.id,
         ts=body.ts.astimezone(UTC),
@@ -315,7 +401,7 @@ async def create_deal(
     )
     await session.commit()
     allocations = await repo.get_allocations(session, user.id, deal.id)
-    return _deal_response(deal, allocations), True
+    return _deal_response(deal, allocations, projection), True
 
 
 async def get_deal(session: AsyncSession, user: CurrentUser, deal_id: UUID) -> DealResponse:
@@ -352,28 +438,37 @@ async def list_deals(
     *,
     from_ts: datetime | None,
     to_ts: datetime | None,
+    period: Period | None,
     platform: str | None,
     direction: str | None,
+    settlement: str | None,
     card_id: UUID | None,
     query: str | None,
     include_voided: bool,
     limit: int,
     cursor: str | None,
 ) -> DealListResponse:
+    if period is not None:
+        if from_ts is not None or to_ts is not None:
+            raise BadRequestError("invalid_period", "Use either period or from/to, not both")
+        window = period_dates(period, datetime.now(ZoneInfo(user.timezone)).date())
+        if window is not None:
+            from_ts = day_bounds(window[0], user.timezone)[0]
+            to_ts = day_bounds(window[1], user.timezone)[0]
     if from_ts is not None and to_ts is not None and from_ts >= to_ts:
         raise BadRequestError("invalid_period", "from must be earlier than to")
-    deals = await repo.list_deals(
-        session,
-        user.id,
+    filters = repo.DealFilters(
         from_ts=from_ts,
         to_ts=to_ts,
         platform=platform,
         direction=direction,
+        settlement=settlement,
         card_id=card_id,
         query=query,
         include_voided=include_voided,
-        before=_decode_cursor(cursor),
-        limit=limit + 1,
+    )
+    deals = await repo.list_deals(
+        session, user.id, filters, before=_decode_cursor(cursor), limit=limit + 1
     )
     has_more = len(deals) > limit
     page = deals[:limit]
@@ -382,9 +477,18 @@ async def list_deals(
         user.id,
         {deal.id for deal in page},
     )
+    count, sell_count, uah, usdt, bank_fees = await repo.summarize_deals(session, user.id, filters)
     return DealListResponse(
         items=[_deal_response(deal, allocations[deal.id]) for deal in page],
         next_cursor=_encode_cursor(page[-1]) if has_more and page else None,
+        summary=DealListSummary(
+            count=count,
+            sell_count=sell_count,
+            buy_count=count - sell_count,
+            uah=quantize_uah(uah),
+            usdt=quantize(usdt, Decimal("0.000001")),
+            bank_fees=quantize_uah(bank_fees),
+        ),
     )
 
 
@@ -421,6 +525,9 @@ async def patch_deal(
     new_body = DealCreate.model_validate(merged)
     settings = await _settings(session, user.id)
     prepared = await _prepare_deal(session, user, new_body, settings)
+    projection = await _project_limits(
+        session, user, settings, new_body, prepared, exclude_deal_id=deal.id
+    )
     deal.ts = new_body.ts.astimezone(UTC)
     deal.platform = new_body.platform
     deal.direction = new_body.direction
@@ -440,7 +547,7 @@ async def patch_deal(
     await session.commit()
     await session.refresh(deal)
     allocations = await repo.get_allocations(session, user.id, deal.id)
-    return _deal_response(deal, allocations)
+    return _deal_response(deal, allocations, projection)
 
 
 async def set_deal_status(

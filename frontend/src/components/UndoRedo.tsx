@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import { Redo2, Undo2 } from 'lucide-react';
-import { useData, useUi } from '../lib/store';
+import { useUi } from '../lib/store';
+import { useCellHistory } from '../api/cells';
 import { IconBtn } from './ui';
 
 /**
@@ -8,10 +9,10 @@ import { IconBtn } from './ui';
  * Гарячі клавіші: Ctrl+Z, Ctrl+Y (або Ctrl+Shift+Z), коли курсор не в полі вводу.
  */
 export function UndoRedo() {
-  const past = useData((s) => s.history.past.length);
-  const future = useData((s) => s.history.future.length);
-  const undo = useData((s) => s.undo);
-  const redo = useData((s) => s.redo);
+  const past = useCellHistory((s) => s.past.length);
+  const future = useCellHistory((s) => s.future.length);
+  const undo = useCellHistory((s) => s.undo);
+  const redo = useCellHistory((s) => s.redo);
   const toast = useUi((s) => s.toast);
 
   useEffect(() => {
